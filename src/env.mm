@@ -576,6 +576,23 @@ int l_get_hook(lua_State* L) {
     return 1;
 }
 
+std::string build_hook_thunk_source(uint8_t nups) {
+    if (nups == 0) {
+        return kHookThunkLua;
+    }
+    std::string src = "local ";
+    for (uint8_t i = 0; i < nups; ++i) {
+        if (i > 0) src += ",";
+        src += "u" + std::to_string(i);
+    }
+    src += " = ...\nreturn function(...) return __alterror_get_hook(debug.info(1, 'f')";
+    for (uint8_t i = 0; i < nups; ++i) {
+        src += ",u" + std::to_string(i);
+    }
+    src += ")(...) end";
+    return src;
+}
+
 int l_hookfunction(lua_State* L) {
     if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.type(L, 2) != LUA_TFUNCTION) {
         g_api.pushnil(L);
@@ -625,7 +642,7 @@ int l_hookfunction(lua_State* L) {
             g_api.pushnil(L);
             g_api.setupvalue(L, 1, i);
         }
-    } else if (!old_is_c && !new_is_c && new_nup <= old_nup) {
+    } else if (!old_is_c && !new_is_c && new_nup == old_nup) {
         void* new_env = *reinterpret_cast<void* const*>(new_cl + rbx_struct::cl_env);
         void* new_proto = *reinterpret_cast<void* const*>(new_cl + rbx_struct::cl_l_p);
         old_cl[rbx_struct::cl_stacksize] = new_cl[rbx_struct::cl_stacksize];
@@ -642,12 +659,8 @@ int l_hookfunction(lua_State* L) {
                 gc_barrier(L, old_cl, *reinterpret_cast<void* const*>(src));
             }
         }
-        for (uint8_t i = new_nup; i < old_nup; ++i) {
-            uint8_t* dst = old_cl + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size;
-            *reinterpret_cast<int32_t*>(dst + rbx_struct::tvalue_tt_off) = LUA_TNIL;
-        }
     } else {
-        // Fallback trampoline via registry hook table when upvalues exceed old capacity or C/Lua kinds differ
+        // Fallback trampoline via registry hook table when upvalues differ or C/Lua kinds differ
         g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
         if (g_api.type(L, -1) == LUA_TTABLE) {
             g_api.pushlightuserdata(L, old_cl);
@@ -664,13 +677,14 @@ int l_hookfunction(lua_State* L) {
                 g_api.setupvalue(L, 1, i);
             }
         } else {
+            const std::string thunk_src = build_hook_thunk_source(old_nup);
             std::string bc;
-            if (compile_luau(kHookThunkLua, bc) &&
+            if (compile_luau(thunk_src, bc) &&
                 load_luau_bytecode(g_api.base, L, "@alterror_hook_thunk", bc.data(), bc.size()) == 0) {
                 apply_executor_env(g_api.base, L);
                 if (g_api.pcall(L, 0, 1, 0) == 0 && g_api.type(L, -1) == LUA_TFUNCTION) {
                     const auto* thunk = reinterpret_cast<const uint8_t*>(g_api.topointer(L, -1));
-                    if (thunk && thunk[rbx_struct::cl_isC] == 0) {
+                    if (thunk && thunk[rbx_struct::cl_isC] == 0 && thunk[rbx_struct::cl_nupvalues] == old_nup) {
                         void* genv_tbl = *reinterpret_cast<void* const*>(thunk + rbx_struct::cl_env);
                         void* thunk_proto = *reinterpret_cast<void* const*>(thunk + rbx_struct::cl_l_p);
                         old_cl[rbx_struct::cl_stacksize] = thunk[rbx_struct::cl_stacksize];

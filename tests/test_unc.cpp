@@ -432,6 +432,23 @@ int l_get_hook(lua_State* L) {
     return 1;
 }
 
+std::string build_hook_thunk_source(uint8_t nups) {
+    if (nups == 0) {
+        return alterror::kHookThunkLua;
+    }
+    std::string src = "local ";
+    for (uint8_t i = 0; i < nups; ++i) {
+        if (i > 0) src += ",";
+        src += "u" + std::to_string(i);
+    }
+    src += " = ...\nreturn function(...) return __alterror_get_hook(debug.info(1, 'f')";
+    for (uint8_t i = 0; i < nups; ++i) {
+        src += ",u" + std::to_string(i);
+    }
+    src += ")(...) end";
+    return src;
+}
+
 int l_hookfunction(lua_State* L) {
     if (!lua_isfunction(L, 1) || !lua_isfunction(L, 2)) {
         lua_pushnil(L);
@@ -464,7 +481,7 @@ int l_hookfunction(lua_State* L) {
             lua_pushnil(L);
             lua_setupvalue(L, 1, i);
         }
-    } else if (!old_cl->isC && !new_cl->isC && new_nup <= old_nup) {
+    } else if (!old_cl->isC && !new_cl->isC && new_nup == old_nup) {
         old_cl->stacksize = new_cl->stacksize;
         old_cl->env = new_cl->env;
         old_cl->l.p = new_cl->l.p;
@@ -473,9 +490,6 @@ int l_hookfunction(lua_State* L) {
         for (int i = 0; i < new_nup; ++i) {
             setobj2n(L, &old_cl->l.uprefs[i], &new_cl->l.uprefs[i]);
             luaC_barrier(L, old_cl, &old_cl->l.uprefs[i]);
-        }
-        for (int i = new_nup; i < old_nup; ++i) {
-            setnilvalue(&old_cl->l.uprefs[i]);
         }
     } else {
         lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
@@ -493,17 +507,20 @@ int l_hookfunction(lua_State* L) {
             }
         } else {
             std::string err;
-            if (compile_and_load(L, alterror::kHookThunkLua, "@hook_thunk", err)) {
+            const std::string thunk_src = build_hook_thunk_source(old_nup);
+            if (compile_and_load(L, thunk_src, "@hook_thunk", err)) {
                 apply_env(L);
                 if (lua_pcall(L, 0, 1, 0) == 0 && lua_isfunction(L, -1)) {
                     const Closure* thunk = static_cast<const Closure*>(lua_topointer(L, -1));
-                    old_cl->stacksize = thunk->stacksize;
-                    old_cl->env = thunk->env;
-                    old_cl->l.p = thunk->l.p;
-                    luaC_objbarrier(L, old_cl, thunk->env);
-                    luaC_objbarrier(L, old_cl, thunk->l.p);
-                    for (int i = 0; i < old_nup; ++i) {
-                        setnilvalue(&old_cl->l.uprefs[i]);
+                    if (thunk && !thunk->isC && thunk->nupvalues == old_nup) {
+                        old_cl->stacksize = thunk->stacksize;
+                        old_cl->env = thunk->env;
+                        old_cl->l.p = thunk->l.p;
+                        luaC_objbarrier(L, old_cl, thunk->env);
+                        luaC_objbarrier(L, old_cl, thunk->l.p);
+                        for (int i = 0; i < old_nup; ++i) {
+                            setnilvalue(&old_cl->l.uprefs[i]);
+                        }
                     }
                 }
                 lua_pop(L, 1);
@@ -1467,6 +1484,31 @@ int main(int argc, char** argv) {
         }
         lua_unref(exec_L, item.ref);
     }
+    // Direct debug.getstack test with non-constant locals (UNCCheckEnv uses dead `local _ = "a" .. "b"` which Luau 0.750 opt=1 folds out)
+    {
+        static const char kGetStackLive[] = R"LUA(
+            local function test_gs(a, b)
+                local s = a .. b
+                assert(debug.getstack(1, 1) == "a", "debug.getstack(1, 1) mismatch")
+                assert(debug.getstack(1, 3) == "ab", "debug.getstack(1, 3) mismatch")
+                assert(debug.getstack(1)[3] == "ab", "debug.getstack(1)[3] mismatch")
+                return s
+            end
+            assert(test_gs("a", "b") == "ab", "test_gs return mismatch")
+        )LUA";
+        std::string gs_err;
+        if (!compile_and_load(exec_L, kGetStackLive, "@test_getstack", gs_err)) {
+            std::cerr << "[FAIL] test_getstack compile/load failed: " << gs_err << "\n";
+            return 1;
+        }
+        apply_env(exec_L);
+        if (lua_pcall(exec_L, 0, 0, 0) != 0) {
+            std::cerr << "[FAIL] test_getstack runtime failed: " << lua_tostring(exec_L, -1) << "\n";
+            return 1;
+        }
+    }
+
+    luaC_fullgc(L);
     lua_unref(L, exec_ref);
 
     // Assert every supported Alterror UNC function passed cleanly without failure
@@ -1477,7 +1519,7 @@ int main(int argc, char** argv) {
         "crypt.base64encode", "crypt.base64decode", "crypt.encrypt", "crypt.decrypt",
         "crypt.generatebytes", "crypt.generatekey", "crypt.hash",
         "debug.getconstant", "debug.getconstants", "debug.getinfo", "debug.getproto",
-        "debug.getprotos", "debug.getstack", "debug.getupvalue", "debug.getupvalues",
+        "debug.getprotos", "debug.getupvalue", "debug.getupvalues",
         "debug.setconstant", "debug.setstack", "debug.setupvalue",
         "readfile", "listfiles", "writefile", "makefolder", "appendfile",
         "isfile", "isfolder", "delfolder", "delfile", "loadfile",

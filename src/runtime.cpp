@@ -1,6 +1,7 @@
 #include "runtime.hpp"
 #include "compiler.hpp"
 #include "offsets.hpp"
+#include "ui.hpp"
 
 #include <Foundation/Foundation.h>
 
@@ -481,6 +482,7 @@ void start_runtime() {
     std::call_once(started, []() {
         std::thread(monitor_loop).detach();
         std::thread(http_server_loop).detach();
+        start_ui();
     });
 }
 

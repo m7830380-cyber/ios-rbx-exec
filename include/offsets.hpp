@@ -40,10 +40,11 @@ namespace whsj {
 
 namespace script_context {
     inline constexpr uintptr_t get_from_state  = 0x24140d8; // ScriptContext*(lua_State*)
-    inline constexpr uintptr_t get_global_state = 0x2478c10; // GlobalState*(ScriptContext*, int stateIndex)
+    inline constexpr uintptr_t get_global_state = 0x2478c10; // GlobalState*(ScriptContext + 0x180, int stateIndex)
     inline constexpr uintptr_t resume_fn       = 0x2451b8c;
 
-    inline constexpr size_t    gs_base         = 0xe0;      // ScriptContext + 0xe0 + idx * 0x320
+    inline constexpr size_t    gs_subobj       = 0x180;     // ScriptContext + 0x180 (0x2350cc4)
+    inline constexpr size_t    gs_base         = 0x260;     // ScriptContext + 0x180 + 0xe0 + idx * 0x320
     inline constexpr size_t    gs_stride       = 0x320;
     inline constexpr size_t    gs_lua_state    = 0x210;     // pointer-obfuscated lua_State*
 }

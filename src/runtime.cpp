@@ -200,21 +200,19 @@ void execute_on_vm(uintptr_t base, lua_State* L_vm, const PendingScript& job) {
     p_settop(L_vm, saved_top);
 }
 
-void* resolve_script_context(uintptr_t base, void* job) noexcept {
-    void* dm_or_child = *reinterpret_cast<void* const*>(
-        reinterpret_cast<uintptr_t>(job) + rbx::offsets::whsj::datamodel_sp);
-    if (!dm_or_child) return nullptr;
+void* resolve_script_context(uintptr_t /*base*/, void* job) noexcept {
+    // WaitingHybridScriptsJob +0x1b0 holds ScriptContext* and +0x1b8 holds its libc++ __shared_weak_count*.
+    const auto job_addr = reinterpret_cast<uintptr_t>(job);
+    void* sc = *reinterpret_cast<void* const*>(job_addr + rbx::offsets::whsj::datamodel_sp);
+    void* ctrl = *reinterpret_cast<void* const*>(job_addr + rbx::offsets::whsj::datamodel_sp + 8);
+    if (!sc || !ctrl) return nullptr;
 
-    auto* stage2 = fn_at<get_sc_stage2_fn>(base, rbx::offsets::whsj::get_sc_stage2);
-    void* root_dm = stage2(dm_or_child);
-    if (!root_dm) return nullptr;
+    // libc++ __shared_weak_count::__shared_owners_ at +0x8 is >= 0 while at least one shared_ptr owns it.
+    const long owners = __atomic_load_n(
+        reinterpret_cast<const long*>(reinterpret_cast<uintptr_t>(ctrl) + 8),
+        __ATOMIC_ACQUIRE);
+    if (owners < 0) return nullptr;
 
-    ScriptContextResult res{};
-    auto* stage1 = fn_at<get_sc_stage1_fn>(base, rbx::offsets::whsj::get_sc_stage1);
-    auto* dtor   = fn_at<get_sc_stage1_dtor_fn>(base, rbx::offsets::whsj::get_sc_stage1_dtor);
-    stage1(&res, reinterpret_cast<uintptr_t>(root_dm) + rbx::offsets::whsj::script_ctx_slot);
-    void* sc = res.sc_ptr;
-    dtor(&res);
     return sc;
 }
 
@@ -228,8 +226,11 @@ int hooked_whsj_step(void* job, void* stats) {
     if (!sc) return rc;
 
     const uintptr_t gs0 = reinterpret_cast<uintptr_t>(sc) + rbx::offsets::script_context::gs_base;
-    lua_State* L_vm = reinterpret_cast<lua_State*>(rbx::offsets::deobfuscate_lua_state(gs0));
-    if (!L_vm) return rc;
+    const uintptr_t l_addr = rbx::offsets::deobfuscate_lua_state(gs0);
+    if (l_addr < 0x100000000ULL || l_addr >= 0x10000000000ULL || (l_addr & 0x7ULL) != 0) {
+        return rc;
+    }
+    lua_State* L_vm = reinterpret_cast<lua_State*>(l_addr);
 
     g_attached.store(true, std::memory_order_release);
 

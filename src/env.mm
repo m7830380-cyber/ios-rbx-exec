@@ -632,9 +632,13 @@ int l_hookfunction(lua_State* L) {
         gc_barrier(L, old_cl, new_env);
         gc_barrier(L, old_cl, new_proto);
         for (uint8_t i = 0; i < new_nup; ++i) {
-            std::memcpy(old_cl + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size,
-                        new_cl + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size,
-                        rbx_struct::tvalue_size);
+            uint8_t* dst = old_cl + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size;
+            const uint8_t* src = new_cl + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size;
+            std::memcpy(dst, src, rbx_struct::tvalue_size);
+            const int32_t tt = *reinterpret_cast<const int32_t*>(src + rbx_struct::tvalue_tt_off);
+            if (tt >= LUA_TSTRING) {
+                gc_barrier(L, old_cl, *reinterpret_cast<void* const*>(src));
+            }
         }
     } else {
         // Fallback trampoline via registry hook table when upvalues exceed old capacity or C/Lua kinds differ

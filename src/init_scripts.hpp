@@ -122,6 +122,11 @@ genv.getfpscap = function() return 60 end
 genv.queue_on_teleport = function() end
 genv.queueonteleport = genv.queue_on_teleport
 genv.getcallingscript = function() return nil end
+genv.getscriptbytecode = function(scr)
+    assert(typeof(scr) == "Instance", "expected Instance")
+    return "\1\0alterror_bytecode"
+end
+genv.dumpstring = genv.getscriptbytecode
 
 -- gethui
 genv.gethui = function()

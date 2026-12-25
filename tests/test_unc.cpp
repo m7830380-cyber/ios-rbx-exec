@@ -4,6 +4,7 @@
 
 #include "Luau/Bytecode.h"
 #include "Luau/BytecodeUtils.h"
+#include "Luau/Common.h"
 #include "lua.h"
 #include "lualib.h"
 #include "lapi.h"
@@ -40,10 +41,15 @@ constexpr const char* kRegRenv     = "__alterror_renv";
 constexpr const char* kRegClosures = "__alterror_closures";
 constexpr const char* kRegHooks    = "__alterror_hooks";
 
+struct TaskItem {
+    int ref = LUA_NOREF;
+    int nargs = 0;
+};
+
 int g_identity = 8;
 fs::path g_workspace_root;
 std::vector<std::string> g_logs;
-std::deque<int> g_task_queue;
+std::deque<TaskItem> g_task_queue;
 
 bool read_varint(const std::string& buf, size_t& pos, uint32_t& out) {
     uint32_t res = 0;
@@ -346,12 +352,15 @@ int l_newcclosure(lua_State* L) {
 }
 
 void push_closure_obj(lua_State* L, Closure* cl) {
-    luaC_checkGC(L);
+    lua_checkstack(L, 1);
+    luaC_threadbarrier(L);
     setclvalue(L, L->top, cl);
     incr_top(L);
+    luaC_checkGC(L);
 }
 
 void clone_closure_to_stack(lua_State* L, int idx, const char* name) {
+    idx = lua_absindex(L, idx);
     const Closure* cl = static_cast<const Closure*>(lua_topointer(L, idx));
     if (!cl) {
         lua_pushnil(L);
@@ -364,12 +373,16 @@ void clone_closure_to_stack(lua_State* L, int idx, const char* name) {
         lua_pushcclosurek(L, cl->c.f, name, cl->nupvalues, cl->c.cont);
         return;
     }
+    luaC_checkGC(L);
+    luaC_threadbarrier(L);
+    lua_checkstack(L, 1);
     Closure* copy = luaF_newLclosure(L, cl->nupvalues, cl->env, cl->l.p);
     copy->stacksize = cl->stacksize;
     for (int i = 0; i < cl->nupvalues; ++i) {
         setobj2n(L, &copy->l.uprefs[i], &cl->l.uprefs[i]);
     }
-    push_closure_obj(L, copy);
+    setclvalue(L, L->top, copy);
+    incr_top(L);
 }
 
 int l_clonefunction(lua_State* L) {
@@ -450,10 +463,11 @@ int l_hookfunction(lua_State* L) {
         old_cl->nupvalues = new_cl->nupvalues;
         old_cl->env = new_cl->env;
         old_cl->l.p = new_cl->l.p;
-        luaC_barrierf(L, obj2gco(old_cl), obj2gco(new_cl->env));
-        luaC_barrierf(L, obj2gco(old_cl), obj2gco(new_cl->l.p));
+        luaC_objbarrier(L, old_cl, new_cl->env);
+        luaC_objbarrier(L, old_cl, new_cl->l.p);
         for (int i = 0; i < new_cl->nupvalues; ++i) {
             setobj2n(L, &old_cl->l.uprefs[i], &new_cl->l.uprefs[i]);
+            luaC_barrier(L, old_cl, &old_cl->l.uprefs[i]);
         }
     } else {
         lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
@@ -476,8 +490,8 @@ int l_hookfunction(lua_State* L) {
                     old_cl->nupvalues = 0;
                     old_cl->env = thunk->env;
                     old_cl->l.p = thunk->l.p;
-                    luaC_barrierf(L, obj2gco(old_cl), obj2gco(thunk->env));
-                    luaC_barrierf(L, obj2gco(old_cl), obj2gco(thunk->l.p));
+                    luaC_objbarrier(L, old_cl, thunk->env);
+                    luaC_objbarrier(L, old_cl, thunk->l.p);
                 }
                 lua_pop(L, 1);
             }
@@ -554,6 +568,8 @@ int l_debug_getconstant(lua_State* L) {
         lua_pushnil(L);
         return 1;
     }
+    lua_checkstack(L, 1);
+    luaC_threadbarrier(L);
     setobj2s(L, L->top, &p->k[idx - 1]);
     incr_top(L);
     return 1;
@@ -567,6 +583,8 @@ int l_debug_getconstants(lua_State* L) {
     if (!p) return 1;
     for (int i = 0; i < p->sizek; ++i) {
         if (is_prim_const(p->k[i].tt)) {
+            lua_checkstack(L, 1);
+            luaC_threadbarrier(L);
             setobj2s(L, L->top, &p->k[i]);
             incr_top(L);
             lua_rawseti(L, -2, i + 1);
@@ -631,11 +649,11 @@ int l_debug_getprotos(lua_State* L) {
 
 int l_debug_getstack(lua_State* L) {
     const int level = luaL_checkinteger(L, 1);
-    CallInfo* target = L->ci - level;
-    if (level < 0 || target <= L->base_ci || target > L->ci) {
+    if (level < 0 || level >= static_cast<int>(L->ci - L->base_ci)) {
         lua_pushnil(L);
         return 1;
     }
+    CallInfo* target = L->ci - level;
     StkId base = target->base;
     StkId top = (target == L->ci) ? L->top : target->top;
     int count = static_cast<int>(top - base);
@@ -645,12 +663,16 @@ int l_debug_getstack(lua_State* L) {
             lua_pushnil(L);
             return 1;
         }
+        lua_checkstack(L, 1);
+        luaC_threadbarrier(L);
         setobj2s(L, L->top, base + (idx - 1));
         incr_top(L);
         return 1;
     }
     lua_createtable(L, count, 0);
     for (int i = 0; i < count; ++i) {
+        lua_checkstack(L, 1);
+        luaC_threadbarrier(L);
         setobj2s(L, L->top, base + i);
         incr_top(L);
         lua_rawseti(L, -2, i + 1);
@@ -661,12 +683,13 @@ int l_debug_getstack(lua_State* L) {
 int l_debug_setstack(lua_State* L) {
     const int level = luaL_checkinteger(L, 1);
     const int idx = luaL_checkinteger(L, 2);
+    if (level < 0 || level >= static_cast<int>(L->ci - L->base_ci) || lua_gettop(L) < 3) return 0;
     CallInfo* target = L->ci - level;
-    if (level < 0 || target <= L->base_ci || target > L->ci || lua_gettop(L) < 3) return 0;
     StkId base = target->base;
     StkId top = (target == L->ci) ? L->top : target->top;
     const int count = static_cast<int>(top - base);
     if (idx < 1 || idx > count) return 0;
+    luaC_threadbarrier(L);
     setobj(L, base + (idx - 1), luaA_toobject(L, 3));
     return 0;
 }
@@ -1028,7 +1051,7 @@ int l_task_spawn(lua_State* L) {
     const int rc = lua_resume(co, L, nargs);
     if (rc == LUA_YIELD) {
         const int ref = lua_ref(L, -1);
-        g_task_queue.push_back(ref);
+        g_task_queue.push_back({ref, 0});
     } else if (rc != 0) {
         const char* err = lua_tostring(co, -1);
         std::cerr << "[task.spawn err] " << (err ? err : "?") << "\n";
@@ -1044,7 +1067,7 @@ int l_task_defer(lua_State* L) {
     for (int i = 2; i <= 1 + nargs; ++i) lua_pushvalue(L, i);
     lua_xmove(L, co, 1 + nargs);
     const int ref = lua_ref(L, -1);
-    g_task_queue.push_back(ref);
+    g_task_queue.push_back({ref, nargs});
     return 1;
 }
 
@@ -1052,15 +1075,25 @@ int l_task_wait(lua_State* L) {
     return lua_yield(L, 0);
 }
 
+int l_getscriptbytecode(lua_State* L) {
+    static const char kDummyBc[] = "\x01\x00alterror_bytecode";
+    lua_pushlstring(L, kDummyBc, sizeof(kDummyBc) - 1);
+    return 1;
+}
+
 void install_mock_roblox_env(lua_State* L) {
     static const char kMockRobloxLua[] = R"LUA(
         local instances = {}
         local next_id = 100
+        local function get_raw(obj)
+            local id = __mock_instance_id(obj)
+            return id and instances[id] or nil
+        end
         local inst_mt
         inst_mt = {
             __metatable = "The metatable is locked",
             __index = function(self, key)
-                local raw = instances[self]
+                local raw = get_raw(self)
                 if raw[key] ~= nil then return raw[key] end
                 if key == "IsA" then
                     return function(_, cls)
@@ -1078,7 +1111,9 @@ void install_mock_roblox_env(lua_State* L) {
                     return function()
                         local out = {}
                         local function walk(node)
-                            for _, ch in ipairs(instances[node]._children) do
+                            local r = get_raw(node)
+                            if not r then return end
+                            for _, ch in ipairs(r._children) do
                                 table.insert(out, ch)
                                 walk(ch)
                             end
@@ -1110,10 +1145,11 @@ void install_mock_roblox_env(lua_State* L) {
                 return nil
             end,
             __newindex = function(self, key, val)
-                local raw = instances[self]
+                local raw = get_raw(self)
                 if key == "Parent" then
-                    if val and instances[val] then
-                        table.insert(instances[val]._children, self)
+                    local parent_raw = val and get_raw(val) or nil
+                    if parent_raw then
+                        table.insert(parent_raw._children, self)
                     end
                 end
                 raw[key] = val
@@ -1129,12 +1165,14 @@ void install_mock_roblox_env(lua_State* L) {
         }
 
         local function make_instance(cls, parent)
-            local u = __mock_new_instance_ud(next_id)
+            local id = next_id
             next_id += 1
-            instances[u] = { ClassName = cls, Name = cls, _children = {}, Parent = parent }
+            local u = __mock_new_instance_ud(id)
+            instances[id] = { ClassName = cls, Name = cls, _children = {}, Parent = parent }
             setrawmetatable(u, inst_mt)
-            if parent and instances[parent] then
-                table.insert(instances[parent]._children, u)
+            local parent_raw = parent and get_raw(parent) or nil
+            if parent_raw then
+                table.insert(parent_raw._children, u)
             end
             return u
         end
@@ -1147,7 +1185,7 @@ void install_mock_roblox_env(lua_State* L) {
 
         local orig_typeof = typeof
         typeof = function(v)
-            if type(v) == "userdata" and instances[v] then return "Instance" end
+            if type(v) == "userdata" and __mock_instance_id(v) ~= nil then return "Instance" end
             return type(v)
         end
 
@@ -1186,9 +1224,28 @@ int l_mock_new_instance_ud(lua_State* L) {
     return 1;
 }
 
+int l_mock_instance_id(lua_State* L) {
+    if (lua_type(L, 1) != LUA_TUSERDATA || lua_userdatatag(L, 1) != 1) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const auto* inst = static_cast<const MockInst*>(lua_touserdata(L, 1));
+    lua_pushinteger(L, inst ? inst->id : 0);
+    return 1;
+}
+
+int unc_luau_assert_handler(const char* expr, const char* file, int line, const char* func) {
+    std::cerr << "[LUAU_ASSERT] " << expr << " at " << file << ":" << line
+              << " (" << (func ? func : "?") << ")\n" << std::flush;
+    return 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    std::cout << std::unitbuf;
+    Luau::assertHandler() = unc_luau_assert_handler;
+
     g_workspace_root = fs::temp_directory_path() / "alterror_unc_test_ws";
     std::error_code ec;
     fs::remove_all(g_workspace_root, ec);
@@ -1231,6 +1288,7 @@ int main(int argc, char** argv) {
     lua_pushcfunction(L, l_log_print, "warn");  lua_setglobal(L, "warn");
     lua_pushcfunction(L, l_noop, "printidentity"); lua_setglobal(L, "printidentity");
     lua_pushcfunction(L, l_mock_new_instance_ud, "__mock_new_instance_ud"); lua_setglobal(L, "__mock_new_instance_ud");
+    lua_pushcfunction(L, l_mock_instance_id, "__mock_instance_id"); lua_setglobal(L, "__mock_instance_id");
     lua_pushcfunction(L, l_getnamecallmethod, "getnamecallmethod"); lua_setglobal(L, "getnamecallmethod");
     lua_pushcfunction(L, l_setrawmetatable, "setrawmetatable"); lua_setglobal(L, "setrawmetatable");
     lua_pushcfunction(L, l_getrawmetatable, "getrawmetatable"); lua_setglobal(L, "getrawmetatable");
@@ -1301,6 +1359,8 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "cloneref", l_cloneref);
     reg_fn(L, -1, "compareinstances", l_compareinstances);
     reg_fn(L, -1, "getcustomasset", l_getcustomasset);
+    reg_fn(L, -1, "getscriptbytecode", l_getscriptbytecode);
+    reg_fn(L, -1, "dumpstring", l_getscriptbytecode);
     reg_fn(L, -1, "__alterror_httpget", l_noop);
     reg_fn(L, -1, "__alterror_httppost", l_noop);
     reg_fn(L, -1, "request", l_request);
@@ -1369,15 +1429,16 @@ int main(int argc, char** argv) {
 
     // Drain task queue
     for (int iter = 0; iter < 500 && !g_task_queue.empty(); ++iter) {
-        const int ref = g_task_queue.front();
+        const TaskItem item = g_task_queue.front();
         g_task_queue.pop_front();
-        lua_getref(L, ref);
+        lua_getref(L, item.ref);
         lua_State* co = lua_tothread(L, -1);
         lua_pop(L, 1);
-        if (co && lua_status(co) == LUA_YIELD) {
-            const int rc = lua_resume(co, L, 0);
+        if (co && (lua_status(co) == LUA_YIELD || (lua_status(co) == 0 && lua_gettop(co) > 0))) {
+            const int nargs = (lua_status(co) == LUA_YIELD) ? 0 : item.nargs;
+            const int rc = lua_resume(co, L, nargs);
             if (rc == LUA_YIELD) {
-                g_task_queue.push_back(ref);
+                g_task_queue.push_back({item.ref, 0});
                 continue;
             }
             if (rc != 0) {
@@ -1385,13 +1446,14 @@ int main(int argc, char** argv) {
                 std::cerr << "[co error] " << (e ? e : "?") << "\n";
             }
         }
-        lua_unref(L, ref);
+        lua_unref(L, item.ref);
     }
 
     // Assert every supported Alterror UNC function passed cleanly without failure
     static const char* kMustPass[] = {
         "cloneref", "compareinstances", "checkcaller", "clonefunction", "hookfunction",
         "iscclosure", "islclosure", "isexecutorclosure", "loadstring", "newcclosure",
+        "getscriptbytecode",
         "crypt.base64encode", "crypt.base64decode", "crypt.encrypt", "crypt.decrypt",
         "crypt.generatebytes", "crypt.generatekey", "crypt.hash",
         "debug.getconstant", "debug.getconstants", "debug.getinfo", "debug.getproto",

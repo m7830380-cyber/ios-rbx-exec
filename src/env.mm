@@ -1547,7 +1547,10 @@ void run_init_lua(lua_State* L_vm) {
         std::string err = to_std_string(L_vm, -1);
         pop(L_vm, 1);
         if (g_api.stdout_printf) {
-            g_api.stdout_printf(3, "[Alterror] Init Lua load error: %s", err.c_str());
+            const unsigned v = bc.size() >= 1 ? static_cast<uint8_t>(bc[0]) : 0;
+            const unsigned tv = bc.size() >= 2 ? static_cast<uint8_t>(bc[1]) : 0;
+            g_api.stdout_printf(3, "[Alterror] Init Lua load error (v=%u tv=%u len=%zu): %s",
+                                v, tv, bc.size(), err.c_str());
         }
         return;
     }

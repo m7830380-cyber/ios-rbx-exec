@@ -5,12 +5,15 @@
 
 namespace rbx::offsets {
 
-// Target: com.roblox.robloxmobile 2.750.2040 (RobloxLib arm64)
-// All image offsets are relative to the RobloxLib __TEXT base (add ASLR slide).
+// Target: com.roblox.robloxmobile 2.750.2040 (RobloxLib arm64, __TEXT vmaddr = 0x0)
+// All image offsets are relative to the RobloxLib Mach-O base (add ASLR slide).
 
 namespace task_scheduler {
     inline constexpr uintptr_t singleton_ptr   = 0x67d37a0; // TaskScheduler**
-    inline constexpr uintptr_t singleton_guard = 0x67d37a8;
+    inline constexpr uintptr_t singleton_guard = 0x67d37a8; // bit 0 = initialized
+    inline constexpr uintptr_t lock_acquire    = 0x438a1a0; // unique_lock ctor(lock_buf[2], mutex*, 0)
+    inline constexpr uintptr_t lock_release    = 0x438a128; // unique_lock dtor(lock_buf[2])
+
     inline constexpr size_t    struct_size     = 0x208;
     inline constexpr size_t    mutex_offset    = 0x98;
     inline constexpr size_t    jobs_begin      = 0xd0;      // vector<shared_ptr<Job>> (stride 0x10)
@@ -18,40 +21,72 @@ namespace task_scheduler {
     inline constexpr size_t    job_stride      = 0x10;
 
     inline constexpr uintptr_t job_ctor        = 0x2b98134;
-    inline constexpr size_t    job_name        = 0x18;
+    inline constexpr size_t    job_name        = 0x18;      // libc++ std::string
 }
 
 namespace whsj {
+    inline constexpr uintptr_t vtable          = 0x62abd60; // primary vtable, 10 slots ([0..9]), RTTI at [-2..-1]
+    inline constexpr size_t    vtable_step_idx = 9;         // +0x48
+    inline constexpr size_t    vtable_slots    = 10;
+
     inline constexpr uintptr_t ctor            = 0x2469200;
-    inline constexpr uintptr_t step            = 0x2469404;
-    inline constexpr size_t    datamodel_sp    = 0x1b0;     // shared_ptr<DataModel>
-    inline constexpr size_t    script_ctx_slot = 0x1f0;     // -> 0x3d7a598 -> 0x3d7bd90
-    inline constexpr uintptr_t get_sc_stage1   = 0x3d7a598;
-    inline constexpr uintptr_t get_sc_stage2   = 0x3d7bd90;
+    inline constexpr uintptr_t step            = 0x2469404; // int step(Job* self, void* stats)
+    inline constexpr size_t    datamodel_sp    = 0x1b0;     // DataModel* (or child instance)
+    inline constexpr size_t    script_ctx_slot = 0x1f0;     // dm + 0x1f0 -> get_sc_stage1
+    inline constexpr uintptr_t get_sc_stage1   = 0x3d7a598; // void(shared_ptr<ScriptContext>* out, uintptr_t dm_1f0)
+    inline constexpr uintptr_t get_sc_stage1_dtor = 0x3d7a5cc;
+    inline constexpr uintptr_t get_sc_stage2   = 0x3d7bd90; // DataModel*(Instance* dm_or_child)
 }
 
 namespace script_context {
-    inline constexpr uintptr_t get_from_state  = 0x24140d8; // getScriptContext(lua_State*)
-    inline constexpr uintptr_t global_state_fn = 0x2478c10; // G = ScriptContext + 0xf0 + idx * 0x320
+    inline constexpr uintptr_t get_from_state  = 0x24140d8; // ScriptContext*(lua_State*)
+    inline constexpr uintptr_t get_global_state = 0x2478c10; // GlobalState*(ScriptContext*, int stateIndex)
+    inline constexpr uintptr_t resume_fn       = 0x2451b8c;
 
-    inline constexpr size_t    extraspace_off  = 0x60;      // lua_State + 0x60 -> ExtraSpace
-    inline constexpr size_t    shared_es_off   = 0x18;      // ExtraSpace + 0x18 -> SharedExtraSpace
-    inline constexpr size_t    es_sc_off       = 0x28;      // SharedExtraSpace + 0x28 -> ScriptContext*
-
-    inline constexpr size_t    gs_base         = 0xf0;
+    inline constexpr size_t    gs_base         = 0xe0;      // ScriptContext + 0xe0 + idx * 0x320
     inline constexpr size_t    gs_stride       = 0x320;
     inline constexpr size_t    gs_lua_state    = 0x210;     // pointer-obfuscated lua_State*
 }
 
+namespace extraspace {
+    inline constexpr size_t    lua_state_off   = 0x60;      // lua_State + 0x60 -> ExtraSpace*
+    inline constexpr size_t    shared_es_off   = 0x18;      // ExtraSpace + 0x18 -> SharedExtraSpace*
+    inline constexpr size_t    shared_sc_off   = 0x28;      // SharedExtraSpace + 0x28 -> ScriptContext*
+    inline constexpr size_t    capabilities    = 0x40;      // uint64_t capabilities
+    inline constexpr size_t    identity        = 0x78;      // int32_t identity
+    inline constexpr size_t    asset_id        = 0x80;      // int64_t assetId
+}
+
+namespace identity {
+    inline constexpr uint32_t  executor_level  = 8;
+    // id=8 default (0x200000000000003f) | ScriptContext::resume cap mask (0x003fffffffffff00)
+    inline constexpr uint64_t  executor_caps   = 0x203fffffffffff3fULL;
+    inline constexpr uintptr_t cap_table       = 0x4f192d0; // 13 qword entries for ids 1..13
+}
+
 namespace luau {
+    inline constexpr uint8_t   encode_key      = 227;       // wire_op = (canon_op * 227) & 0xff
+
     inline constexpr uintptr_t rbx_luavm_load  = 0x23db380;
-    inline constexpr uintptr_t compile         = 0x272e40c;
-    inline constexpr uintptr_t load            = 0x18d2930; // luau_load
-    inline constexpr uintptr_t lua_resume      = 0x18bf16c;
+    inline constexpr uintptr_t load            = 0x18d2930; // int luau_load(lua_State*, const char* chunk, const char* data, size_t size, int env)
     inline constexpr uintptr_t lua_newthread   = 0x18af96c;
-    inline constexpr uintptr_t lua_pushcclosk  = 0x18b1294; // lua_pushcclosurek
+    inline constexpr uintptr_t lua_gettop      = 0x18afa78;
+    inline constexpr uintptr_t lua_settop      = 0x18afa8c;
+    inline constexpr uintptr_t lua_type        = 0x18aff34;
+    inline constexpr uintptr_t lua_tolstring   = 0x18b0620;
+    inline constexpr uintptr_t lua_pushlstring = 0x18b10a4;
+    inline constexpr uintptr_t lua_pushcclosk  = 0x18b1294;
+    inline constexpr uintptr_t lua_gettable    = 0x18b1598;
+    inline constexpr uintptr_t lua_setfield    = 0x18b1764;
+    inline constexpr uintptr_t lua_getfield    = 0x18b2010;
     inline constexpr uintptr_t lua_pcall       = 0x18b2770;
-    inline constexpr uintptr_t stdout_printf   = 0x2771e3c; // RBX::StandardOut::printf
+    inline constexpr uintptr_t lua_getes       = 0x18b2c80;
+    inline constexpr uintptr_t lua_resume      = 0x18bf16c;
+
+    inline constexpr uintptr_t task_defer      = 0x23f51c4; // int task.defer(lua_State*)
+    inline constexpr uintptr_t task_spawn      = 0x23f5664; // int task.spawn(lua_State*)
+    inline constexpr uintptr_t printidentity   = 0x23e8f7c;
+    inline constexpr uintptr_t stdout_printf   = 0x2771e3c; // void RBX::StandardOut::printf(int type, const char* fmt, ...)
 }
 
 namespace instance {

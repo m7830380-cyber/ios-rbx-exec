@@ -1,4 +1,4 @@
-name: Build iOS Dylib
+name: Build Alterror iOS Dylib
 
 on:
   push:
@@ -24,16 +24,19 @@ jobs:
       - name: Install ldid
         run: brew install ldid
 
+      - name: Checkout upstream Luau compiler
+        run: git clone --depth 1 https://github.com/luau-lang/luau.git vendor/luau
+
       - name: Build arm64 iOS dylib
         run: |
-          make
-          ldid -S build/librbxexec.dylib
-          file build/librbxexec.dylib
-          otool -L build/librbxexec.dylib
+          make -j"$(sysctl -n hw.ncpu)"
+          ldid -S build/libalterror.dylib
+          file build/libalterror.dylib
+          otool -L build/libalterror.dylib
 
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
-          name: librbxexec-ios-arm64
-          path: build/librbxexec.dylib
+          name: libalterror-ios-arm64
+          path: build/libalterror.dylib
           if-no-files-found: error

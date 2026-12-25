@@ -1,4 +1,5 @@
 build/
+vendor/
 *.ipa
 *.dylib
 *.o

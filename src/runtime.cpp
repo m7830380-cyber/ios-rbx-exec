@@ -1,0 +1,472 @@
+#include "runtime.hpp"
+#include "compiler.hpp"
+#include "offsets.hpp"
+
+#include <Foundation/Foundation.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <dirent.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <mutex>
+#include <netinet/in.h>
+#include <os/log.h>
+#include <sstream>
+#include <string>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <unordered_set>
+#include <vector>
+
+namespace alterror {
+namespace {
+
+using lua_State = void;
+
+using stdout_printf_fn     = void (*)(int type, const char* fmt, ...);
+using lock_acquire_fn      = void (*)(void* lock_buf, void* mutex_ptr, int mode);
+using lock_release_fn      = void (*)(void* lock_buf);
+using whsj_step_fn         = int (*)(void* job, void* stats);
+using get_sc_stage1_fn     = void (*)(void* out_sp, uintptr_t dm_1f0);
+using get_sc_stage1_dtor_fn= void (*)(void* sp);
+using get_sc_stage2_fn     = void* (*)(void* dm_or_child);
+
+using luau_load_fn         = int (*)(lua_State* L, const char* chunkname, const char* data, size_t size, int env);
+using lua_newthread_fn     = lua_State* (*)(lua_State* L);
+using lua_gettop_fn        = int (*)(lua_State* L);
+using lua_settop_fn        = void (*)(lua_State* L, int idx);
+using lua_tolstring_fn     = const char* (*)(lua_State* L, int idx, size_t* len);
+using task_defer_fn        = int (*)(lua_State* L);
+
+struct PendingScript {
+    std::string source;
+    std::string chunk_name;
+};
+
+struct alignas(16) ScriptContextResult {
+    void*   datamodel = nullptr;
+    void*   sc_ptr    = nullptr;
+    void*   sc_ctrl   = nullptr;
+    void*   pad0      = nullptr;
+    uint8_t valid     = 0;
+    uint8_t pad1[31]{};
+};
+static_assert(sizeof(ScriptContextResult) == 64);
+
+std::atomic<uintptr_t> g_base{0};
+std::atomic<bool>      g_attached{false};
+std::atomic<void*>     g_hooked_job{nullptr};
+whsj_step_fn           g_orig_whsj_step = nullptr;
+uintptr_t              g_custom_vtable[16]{};
+std::once_flag         g_vtable_init_once;
+
+std::mutex                 g_queue_mtx;
+std::deque<PendingScript>  g_script_queue;
+std::unordered_set<void*>  g_seen_script_contexts;
+
+os_log_t log_handle() {
+    static os_log_t log = os_log_create("com.alterror.runtime", "Alterror");
+    return log;
+}
+
+template <typename T>
+inline T fn_at(uintptr_t base, uintptr_t offset) noexcept {
+    return reinterpret_cast<T>(base + offset);
+}
+
+bool ts_is_ready(uintptr_t base) noexcept {
+    if (base == 0) return false;
+    const auto* guard = reinterpret_cast<const uint8_t*>(
+        base + rbx::offsets::task_scheduler::singleton_guard);
+    return (*guard & 1u) != 0;
+}
+
+void rbx_log(int level, const char* msg) {
+    os_log_with_type(log_handle(), OS_LOG_TYPE_DEFAULT, "%{public}s", msg);
+    const uintptr_t base = g_base.load(std::memory_order_acquire);
+    if (ts_is_ready(base)) {
+        auto* printf_fn = fn_at<stdout_printf_fn>(base, rbx::offsets::luau::stdout_printf);
+        printf_fn(level, "%s", msg);
+    }
+}
+
+uintptr_t find_robloxlib_base() noexcept {
+    const uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; ++i) {
+        const char* name = _dyld_get_image_name(i);
+        if (name && std::strstr(name, "RobloxLib.framework/RobloxLib") != nullptr) {
+            return reinterpret_cast<uintptr_t>(_dyld_get_image_header(i));
+        }
+    }
+    return 0;
+}
+
+std::string read_libcpp_string(uintptr_t addr) noexcept {
+    const auto* raw = reinterpret_cast<const uint8_t*>(addr);
+    const int8_t tag = static_cast<int8_t>(raw[0x17]);
+    if (tag >= 0) {
+        const size_t len = static_cast<size_t>(tag);
+        if (len > 22) return {};
+        return std::string(reinterpret_cast<const char*>(raw), len);
+    }
+    const char* ptr = *reinterpret_cast<const char* const*>(addr);
+    const size_t len = *reinterpret_cast<const size_t*>(addr + 8);
+    if (!ptr || len > 4096) return {};
+    return std::string(ptr, len);
+}
+
+void set_thread_identity(lua_State* L, uint32_t level, uint64_t caps) noexcept {
+    const uintptr_t es = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx::offsets::extraspace::lua_state_off);
+    if (!es) return;
+    *reinterpret_cast<int32_t*>(es + rbx::offsets::extraspace::identity) = static_cast<int32_t>(level);
+    *reinterpret_cast<uint64_t*>(es + rbx::offsets::extraspace::capabilities) = caps;
+}
+
+void load_autoexec_scripts() {
+    @autoreleasepool {
+        NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(
+            NSDocumentDirectory, NSUserDomainMask, YES);
+        if (!dirs || dirs.count == 0) return;
+
+        NSString* autoexec_dir = [[dirs firstObject] stringByAppendingPathComponent:@"Alterror/autoexec"];
+        NSFileManager* fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:autoexec_dir
+            withIntermediateDirectories:YES
+                             attributes:nil
+                                  error:nil];
+
+        NSArray<NSString*>* files = [fm contentsOfDirectoryAtPath:autoexec_dir error:nil];
+        if (!files) return;
+
+        NSArray<NSString*>* sorted = [files sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString* file in sorted) {
+            if (![file hasSuffix:@".lua"] && ![file hasSuffix:@".luau"]) continue;
+            NSString* full = [autoexec_dir stringByAppendingPathComponent:file];
+            NSData* data = [NSData dataWithContentsOfFile:full];
+            if (!data || data.length == 0) continue;
+
+            std::string src(static_cast<const char*>(data.bytes), data.length);
+            std::string chunk = "@" + std::string([file UTF8String]);
+            enqueue_script(std::move(src), std::move(chunk));
+        }
+    }
+}
+
+void execute_on_vm(uintptr_t base, lua_State* L_vm, const PendingScript& job) {
+    std::string bytecode;
+    if (!compile_luau(job.source, bytecode)) {
+        std::string msg = "[Alterror] Compile error (" + job.chunk_name + "): " + bytecode;
+        rbx_log(3, msg.c_str());
+        return;
+    }
+
+    auto* p_gettop      = fn_at<lua_gettop_fn>(base, rbx::offsets::luau::lua_gettop);
+    auto* p_settop      = fn_at<lua_settop_fn>(base, rbx::offsets::luau::lua_settop);
+    auto* p_newthread   = fn_at<lua_newthread_fn>(base, rbx::offsets::luau::lua_newthread);
+    auto* p_tolstring   = fn_at<lua_tolstring_fn>(base, rbx::offsets::luau::lua_tolstring);
+    auto* p_luau_load   = fn_at<luau_load_fn>(base, rbx::offsets::luau::load);
+    auto* p_task_defer  = fn_at<task_defer_fn>(base, rbx::offsets::luau::task_defer);
+
+    const int saved_top = p_gettop(L_vm);
+    lua_State* T = p_newthread(L_vm);
+    if (!T) {
+        p_settop(L_vm, saved_top);
+        rbx_log(3, "[Alterror] lua_newthread returned null");
+        return;
+    }
+
+    set_thread_identity(T, rbx::offsets::identity::executor_level,
+                        rbx::offsets::identity::executor_caps);
+
+    const int load_rc = p_luau_load(T, job.chunk_name.c_str(), bytecode.data(), bytecode.size(), 0);
+    if (load_rc != 0) {
+        const char* err = p_tolstring(T, -1, nullptr);
+        std::string msg = "[Alterror] luau_load error (" + job.chunk_name + "): " +
+                          (err ? err : "unknown error");
+        rbx_log(3, msg.c_str());
+        p_settop(L_vm, saved_top);
+        return;
+    }
+
+    p_task_defer(T);
+    p_settop(L_vm, saved_top);
+}
+
+void* resolve_script_context(uintptr_t base, void* job) noexcept {
+    void* dm_or_child = *reinterpret_cast<void* const*>(
+        reinterpret_cast<uintptr_t>(job) + rbx::offsets::whsj::datamodel_sp);
+    if (!dm_or_child) return nullptr;
+
+    auto* stage2 = fn_at<get_sc_stage2_fn>(base, rbx::offsets::whsj::get_sc_stage2);
+    void* root_dm = stage2(dm_or_child);
+    if (!root_dm) return nullptr;
+
+    ScriptContextResult res{};
+    auto* stage1 = fn_at<get_sc_stage1_fn>(base, rbx::offsets::whsj::get_sc_stage1);
+    auto* dtor   = fn_at<get_sc_stage1_dtor_fn>(base, rbx::offsets::whsj::get_sc_stage1_dtor);
+    stage1(&res, reinterpret_cast<uintptr_t>(root_dm) + rbx::offsets::whsj::script_ctx_slot);
+    void* sc = res.sc_ptr;
+    dtor(&res);
+    return sc;
+}
+
+int hooked_whsj_step(void* job, void* stats) {
+    const int rc = g_orig_whsj_step ? g_orig_whsj_step(job, stats) : 1;
+
+    const uintptr_t base = g_base.load(std::memory_order_acquire);
+    if (!base) return rc;
+
+    void* sc = resolve_script_context(base, job);
+    if (!sc) return rc;
+
+    const uintptr_t gs0 = reinterpret_cast<uintptr_t>(sc) + rbx::offsets::script_context::gs_base;
+    lua_State* L_vm = reinterpret_cast<lua_State*>(rbx::offsets::deobfuscate_lua_state(gs0));
+    if (!L_vm) return rc;
+
+    g_attached.store(true, std::memory_order_release);
+
+    bool is_new_sc = false;
+    {
+        std::lock_guard<std::mutex> lk(g_queue_mtx);
+        if (g_seen_script_contexts.insert(sc).second) {
+            is_new_sc = true;
+            g_script_queue.push_back({
+                "print('[Alterror] Attached to Roblox Game VM!')\n"
+                "printidentity()\n"
+                "warn('[Alterror] HTTP server listening on http://127.0.0.1:6969')\n",
+                "@alterror_init"
+            });
+        }
+    }
+    if (is_new_sc) {
+        rbx_log(1, "[Alterror] Hooked active ScriptContext Game VM");
+        load_autoexec_scripts();
+    }
+
+    std::deque<PendingScript> batch;
+    {
+        std::lock_guard<std::mutex> lk(g_queue_mtx);
+        if (!g_script_queue.empty()) {
+            batch.swap(g_script_queue);
+        }
+    }
+    for (const auto& item : batch) {
+        execute_on_vm(base, L_vm, item);
+    }
+
+    return rc;
+}
+
+void install_whsj_vtable_hook(uintptr_t base, void* job) {
+    std::call_once(g_vtable_init_once, [base]() {
+        const auto* orig = reinterpret_cast<const uintptr_t*>(base + rbx::offsets::whsj::vtable);
+        // Copy RTTI entries [-2..-1] and 10 virtual function slots [0..9]
+        for (size_t i = 0; i < 2 + rbx::offsets::whsj::vtable_slots; ++i) {
+            g_custom_vtable[i] = orig[static_cast<std::ptrdiff_t>(i) - 2];
+        }
+        g_orig_whsj_step = reinterpret_cast<whsj_step_fn>(orig[rbx::offsets::whsj::vtable_step_idx]);
+        g_custom_vtable[2 + rbx::offsets::whsj::vtable_step_idx] =
+            reinterpret_cast<uintptr_t>(&hooked_whsj_step);
+    });
+
+    auto* vptr_slot = reinterpret_cast<uintptr_t*>(job);
+    const uintptr_t orig_vt = base + rbx::offsets::whsj::vtable;
+    const uintptr_t hook_vt = reinterpret_cast<uintptr_t>(&g_custom_vtable[2]);
+    if (__atomic_load_n(vptr_slot, __ATOMIC_RELAXED) == orig_vt) {
+        __atomic_store_n(vptr_slot, hook_vt, __ATOMIC_RELEASE);
+        g_hooked_job.store(job, std::memory_order_release);
+        rbx_log(1, "[Alterror] Installed WaitingHybridScriptsJob vtable hook");
+    }
+}
+
+std::vector<void*> find_unhooked_whsj_jobs(uintptr_t base) {
+    std::vector<void*> jobs;
+    if (!ts_is_ready(base)) return jobs;
+    const uintptr_t ts = *reinterpret_cast<const uintptr_t*>(
+        base + rbx::offsets::task_scheduler::singleton_ptr);
+    if (!ts) return jobs;
+
+    uint64_t lock_buf[2]{};
+    auto* lock_acq = fn_at<lock_acquire_fn>(base, rbx::offsets::task_scheduler::lock_acquire);
+    auto* lock_rel = fn_at<lock_release_fn>(base, rbx::offsets::task_scheduler::lock_release);
+    lock_acq(lock_buf, reinterpret_cast<void*>(ts + rbx::offsets::task_scheduler::mutex_offset), 0);
+
+    const uintptr_t orig_vt = base + rbx::offsets::whsj::vtable;
+    const uintptr_t begin = *reinterpret_cast<const uintptr_t*>(
+        ts + rbx::offsets::task_scheduler::jobs_begin);
+    const uintptr_t end = *reinterpret_cast<const uintptr_t*>(
+        ts + rbx::offsets::task_scheduler::jobs_end);
+
+    if (begin && end >= begin && (end - begin) < 0x10000) {
+        for (uintptr_t it = begin; it < end; it += rbx::offsets::task_scheduler::job_stride) {
+            void* job = *reinterpret_cast<void* const*>(it);
+            if (!job) continue;
+            if (__atomic_load_n(reinterpret_cast<const uintptr_t*>(job), __ATOMIC_RELAXED) != orig_vt) {
+                continue;
+            }
+            const std::string name = read_libcpp_string(
+                reinterpret_cast<uintptr_t>(job) + rbx::offsets::task_scheduler::job_name);
+            if (name.rfind("WaitingHybridScriptsJob", 0) == 0) {
+                jobs.push_back(job);
+            }
+        }
+    }
+
+    lock_rel(lock_buf);
+    return jobs;
+}
+
+void monitor_loop() {
+    uintptr_t base = 0;
+    for (int i = 0; i < 200; ++i) {
+        base = find_robloxlib_base();
+        if (base != 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (!base) {
+        os_log_error(log_handle(), "[Alterror] Failed to locate RobloxLib base");
+        return;
+    }
+    g_base.store(base, std::memory_order_release);
+
+    os_log_with_type(log_handle(), OS_LOG_TYPE_DEFAULT,
+                     "[Alterror] Initialized, RobloxLib base = 0x%llx",
+                     static_cast<unsigned long long>(base));
+
+    while (true) {
+        for (void* job : find_unhooked_whsj_jobs(base)) {
+            install_whsj_vtable_hook(base, job);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+}
+
+std::string read_http_request(int fd) {
+    std::string data;
+    char buf[4096];
+    ssize_t n = 0;
+    size_t header_end = std::string::npos;
+    size_t content_length = 0;
+
+    while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
+        data.append(buf, static_cast<size_t>(n));
+        if (header_end == std::string::npos) {
+            header_end = data.find("\r\n\r\n");
+            if (header_end != std::string::npos) {
+                std::string headers = data.substr(0, header_end);
+                std::string lower = headers;
+                std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+                size_t cl_pos = lower.find("content-length:");
+                if (cl_pos != std::string::npos) {
+                    content_length = static_cast<size_t>(std::strtoull(lower.c_str() + cl_pos + 15, nullptr, 10));
+                    if (content_length > 2 * 1024 * 1024) content_length = 2 * 1024 * 1024;
+                }
+            }
+        }
+        if (header_end != std::string::npos && data.size() >= header_end + 4 + content_length) {
+            break;
+        }
+        if (data.size() > 2 * 1024 * 1024) break;
+    }
+    return data;
+}
+
+void send_http_response(int fd, int status, const char* content_type, const std::string& body) {
+    std::ostringstream oss;
+    oss << "HTTP/1.1 " << status << (status == 200 ? " OK" : " Bad Request") << "\r\n"
+        << "Content-Type: " << content_type << "\r\n"
+        << "Access-Control-Allow-Origin: *\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "Connection: close\r\n\r\n"
+        << body;
+    const std::string resp = oss.str();
+    ::send(fd, resp.data(), resp.size(), 0);
+}
+
+void http_server_loop() {
+    int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return;
+
+    int yes = 1;
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(6969);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(srv, 8) != 0) {
+        ::close(srv);
+        return;
+    }
+
+    while (true) {
+        int client = ::accept(srv, nullptr, nullptr);
+        if (client < 0) continue;
+
+        int nosig = 1;
+        ::setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+
+        const std::string req = read_http_request(client);
+        const size_t header_end = req.find("\r\n\r\n");
+        const std::string head = header_end == std::string::npos ? req : req.substr(0, header_end);
+        const std::string body = header_end == std::string::npos ? "" : req.substr(header_end + 4);
+
+        if (head.rfind("POST /execute", 0) == 0) {
+            if (!body.empty()) {
+                enqueue_script(body, "@alterror_http");
+                send_http_response(client, 200, "application/json", "{\"queued\":true}");
+            } else {
+                send_http_response(client, 400, "application/json", "{\"error\":\"empty body\"}");
+            }
+        } else if (head.rfind("GET /status", 0) == 0) {
+            std::ostringstream oss;
+            oss << "{\"name\":\"Alterror\",\"version\":\"2.750.2040\",\"attached\":"
+                << (g_attached.load(std::memory_order_acquire) ? "true" : "false") << "}";
+            send_http_response(client, 200, "application/json", oss.str());
+        } else {
+            static const char kHtml[] =
+                "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<title>Alterror</title><style>body{background:#111;color:#eee;font-family:-apple-system,sans-serif;padding:16px}"
+                "textarea{width:100%;height:220px;background:#1c1c1e;color:#fff;border:1px solid #333;border-radius:8px;padding:10px;font-family:monospace}"
+                "button{margin-top:10px;padding:10px 18px;background:#0a84ff;color:#fff;border:0;border-radius:8px;font-size:16px}</style></head>"
+                "<body><h3>Alterror (2.750.2040)</h3>"
+                "<textarea id='s'>print('[Alterror] hello from iOS!')\nprintidentity()</textarea><br>"
+                "<button onclick=\"fetch('/execute',{method:'POST',body:document.getElementById('s').value})\">Execute</button>"
+                "</body></html>";
+            send_http_response(client, 200, "text/html; charset=utf-8", kHtml);
+        }
+
+        ::close(client);
+    }
+}
+
+} // namespace
+
+void start_runtime() {
+    static std::once_flag started;
+    std::call_once(started, []() {
+        std::thread(monitor_loop).detach();
+        std::thread(http_server_loop).detach();
+    });
+}
+
+void enqueue_script(std::string source, std::string chunk_name) {
+    std::lock_guard<std::mutex> lk(g_queue_mtx);
+    g_script_queue.push_back({std::move(source), std::move(chunk_name)});
+}
+
+bool is_attached() {
+    return g_attached.load(std::memory_order_acquire);
+}
+
+} // namespace alterror

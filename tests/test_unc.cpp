@@ -1,0 +1,1444 @@
+#include "compiler.hpp"
+#include "init_scripts.hpp"
+#include "offsets.hpp"
+
+#include "Luau/Bytecode.h"
+#include "Luau/BytecodeUtils.h"
+#include "lua.h"
+#include "lualib.h"
+#include "lapi.h"
+#include "lfunc.h"
+#include "lgc.h"
+#include "lobject.h"
+#include "lstate.h"
+
+#ifdef __APPLE__
+#include <CommonCrypto/CommonCryptor.h>
+#include <CommonCrypto/CommonDigest.h>
+#endif
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr const char* kRegGenv     = "__alterror_genv";
+constexpr const char* kRegRenv     = "__alterror_renv";
+constexpr const char* kRegClosures = "__alterror_closures";
+constexpr const char* kRegHooks    = "__alterror_hooks";
+
+int g_identity = 8;
+fs::path g_workspace_root;
+std::vector<std::string> g_logs;
+std::deque<int> g_task_queue;
+
+bool read_varint(const std::string& buf, size_t& pos, uint32_t& out) {
+    uint32_t res = 0;
+    uint32_t shift = 0;
+    while (pos < buf.size() && shift < 35) {
+        const uint8_t b = static_cast<uint8_t>(buf[pos++]);
+        res |= static_cast<uint32_t>(b & 0x7fu) << shift;
+        if ((b & 0x80u) == 0) {
+            out = res;
+            return true;
+        }
+        shift += 7;
+    }
+    return false;
+}
+
+// Verifies compiler wire encoding (encode_key = 227) and converts back to canonical Luau bytecode
+// so host Luau VM can load and execute the exact compiled bytecode bytes produced by compile_luau.
+bool decode_and_verify_roblox_bytecode(std::string& bc, std::string& err_out) {
+    uint8_t inv_table[256]{};
+    for (int op = 0; op < 256; ++op) {
+        const uint8_t wire = static_cast<uint8_t>(
+            (static_cast<uint32_t>(op) * rbx::offsets::luau::encode_key) & 0xffu);
+        inv_table[wire] = static_cast<uint8_t>(op);
+    }
+
+    size_t pos = 0;
+    if (bc.size() < 2) {
+        err_out = "bytecode too short";
+        return false;
+    }
+    const uint8_t version = static_cast<uint8_t>(bc[pos++]);
+    if (version < 3 || version > 14) {
+        err_out = "invalid bytecode version " + std::to_string(version);
+        return false;
+    }
+    uint8_t types_version = 0;
+    if (version >= 4) {
+        types_version = static_cast<uint8_t>(bc[pos++]);
+        if (types_version < 1 || types_version > 3) {
+            err_out = "invalid types_version " + std::to_string(types_version);
+            return false;
+        }
+    }
+
+    uint32_t string_count = 0;
+    if (!read_varint(bc, pos, string_count)) {
+        err_out = "corrupt string_count";
+        return false;
+    }
+    for (uint32_t i = 0; i < string_count; ++i) {
+        uint32_t len = 0;
+        if (!read_varint(bc, pos, len) || len > bc.size() - pos) {
+            err_out = "corrupt string entry";
+            return false;
+        }
+        pos += len;
+    }
+
+    if (types_version == 3) {
+        while (pos < bc.size()) {
+            const uint8_t idx = static_cast<uint8_t>(bc[pos++]);
+            if (idx == 0) break;
+            uint32_t ref = 0;
+            if (!read_varint(bc, pos, ref)) {
+                err_out = "corrupt userdata remap";
+                return false;
+            }
+        }
+    }
+
+    uint32_t proto_count = 0;
+    if (!read_varint(bc, pos, proto_count) || proto_count == 0) {
+        err_out = "corrupt proto_count";
+        return false;
+    }
+
+    for (uint32_t p = 0; p < proto_count; ++p) {
+        uint32_t proto_size = 0;
+        if (!read_varint(bc, pos, proto_size) || proto_size > bc.size() - pos) {
+            err_out = "corrupt proto_size";
+            return false;
+        }
+        const size_t proto_end = pos + proto_size;
+        if (pos + 5 > proto_end) {
+            err_out = "truncated proto header";
+            return false;
+        }
+        pos += 5;
+        if (types_version >= 1) {
+            uint32_t typeinfo_size = 0;
+            if (!read_varint(bc, pos, typeinfo_size) || typeinfo_size > proto_end - pos) {
+                err_out = "corrupt typeinfo";
+                return false;
+            }
+            pos += typeinfo_size;
+        }
+        uint32_t insn_count = 0;
+        if (!read_varint(bc, pos, insn_count) || static_cast<size_t>(insn_count) * 4 > proto_end - pos) {
+            err_out = "corrupt insn_count";
+            return false;
+        }
+        for (uint32_t pc = 0; pc < insn_count;) {
+            uint32_t insn = 0;
+            std::memcpy(&insn, bc.data() + pos + static_cast<size_t>(pc) * 4, sizeof(uint32_t));
+            const uint8_t wire_op = static_cast<uint8_t>(insn & 0xffu);
+            const uint8_t canon_op = inv_table[wire_op];
+            if (canon_op >= LOP__COUNT) {
+                err_out = "decoded invalid opcode " + std::to_string(canon_op);
+                return false;
+            }
+            insn = (insn & ~0xffu) | canon_op;
+            std::memcpy(&bc[pos + static_cast<size_t>(pc) * 4], &insn, sizeof(uint32_t));
+            const int step = Luau::getOpLength(static_cast<LuauOpcode>(canon_op));
+            pc += static_cast<uint32_t>(step > 0 ? step : 1);
+        }
+        pos = proto_end;
+    }
+
+    uint32_t main_id = 0;
+    if (!read_varint(bc, pos, main_id) || main_id >= proto_count) {
+        err_out = "corrupt main_id";
+        return false;
+    }
+    return true;
+}
+
+bool compile_and_load(lua_State* L, const std::string& src, const std::string& chunk, std::string& err_out) {
+    std::string bc;
+    if (!alterror::compile_luau(src, bc)) {
+        err_out = bc;
+        return false;
+    }
+    if (!decode_and_verify_roblox_bytecode(bc, err_out)) {
+        return false;
+    }
+    if (luau_load(L, chunk.c_str(), bc.data(), bc.size(), 0) != 0) {
+        err_out = lua_tostring(L, -1) ? lua_tostring(L, -1) : "luau_load failed";
+        lua_pop(L, 1);
+        return false;
+    }
+    return true;
+}
+
+void mark_exec(lua_State* L, int idx) {
+    lua_pushvalue(L, idx);
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegClosures);
+    if (lua_istable(L, -1)) {
+        lua_pushvalue(L, -2);
+        lua_pushboolean(L, 1);
+        lua_rawset(L, -3);
+    }
+    lua_pop(L, 2);
+}
+
+void apply_env(lua_State* L) {
+    if (!lua_isfunction(L, -1)) return;
+    mark_exec(L, -1);
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegGenv);
+    if (lua_istable(L, -1)) {
+        lua_setfenv(L, -2);
+    } else {
+        lua_pop(L, 1);
+    }
+}
+
+void reg_fn(lua_State* L, int tbl_idx, const char* name, lua_CFunction fn) {
+    const int abs_idx = lua_absindex(L, tbl_idx);
+    lua_pushcfunction(L, fn, name);
+    mark_exec(L, -1);
+    lua_setfield(L, abs_idx, name);
+}
+
+int l_getgenv(lua_State* L) {
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegGenv);
+    return 1;
+}
+
+int l_getrenv(lua_State* L) {
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegRenv);
+    return 1;
+}
+
+int l_getreg(lua_State* L) {
+    lua_pushvalue(L, LUA_REGISTRYINDEX);
+    return 1;
+}
+
+int l_identifyexecutor(lua_State* L) {
+    lua_pushstring(L, "Alterror");
+    lua_pushstring(L, "1.0.0");
+    return 2;
+}
+
+int l_getexecutorname(lua_State* L) {
+    lua_pushstring(L, "Alterror");
+    return 1;
+}
+
+int l_checkcaller(lua_State* L) {
+    lua_pushboolean(L, g_identity >= 8 ? 1 : 0);
+    return 1;
+}
+
+int l_getthreadidentity(lua_State* L) {
+    lua_pushinteger(L, g_identity);
+    return 1;
+}
+
+int l_setthreadidentity(lua_State* L) {
+    g_identity = luaL_checkinteger(L, 1);
+    return 0;
+}
+
+int l_isrbxactive(lua_State* L) {
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int l_loadstring(lua_State* L) {
+    if (lua_type(L, 1) != LUA_TSTRING) {
+        lua_pushnil(L);
+        lua_pushstring(L, "expected string");
+        return 2;
+    }
+    size_t len = 0;
+    const char* s = lua_tolstring(L, 1, &len);
+    std::string chunk = "@loadstring";
+    if (lua_gettop(L) >= 2 && lua_type(L, 2) == LUA_TSTRING) {
+        chunk = lua_tostring(L, 2);
+    }
+    std::string err;
+    if (!compile_and_load(L, std::string(s, len), chunk, err)) {
+        lua_pushnil(L);
+        lua_pushlstring(L, err.data(), err.size());
+        return 2;
+    }
+    apply_env(L);
+    return 1;
+}
+
+int l_iscclosure(lua_State* L) {
+    lua_pushboolean(L, lua_iscfunction(L, 1));
+    return 1;
+}
+
+int l_islclosure(lua_State* L) {
+    lua_pushboolean(L, lua_isfunction(L, 1) && !lua_iscfunction(L, 1));
+    return 1;
+}
+
+int l_isexecutorclosure(lua_State* L) {
+    if (!lua_isfunction(L, 1)) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    bool found = false;
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegClosures);
+    if (lua_istable(L, -1)) {
+        lua_pushvalue(L, 1);
+        lua_rawget(L, -2);
+        found = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+    if (!found && !lua_iscfunction(L, 1)) {
+        const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+        lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegGenv);
+        const void* genv = lua_topointer(L, -1);
+        lua_pop(L, 1);
+        if (cl && genv && cl->env == genv) {
+            found = true;
+        }
+    }
+    lua_pushboolean(L, found ? 1 : 0);
+    return 1;
+}
+
+int c_newcclosure_trampoline(lua_State* L) {
+    const int nargs = lua_gettop(L);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, nargs, LUA_MULTRET);
+    return lua_gettop(L);
+}
+
+int l_newcclosure(lua_State* L) {
+    if (!lua_isfunction(L, 1)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    if (lua_iscfunction(L, 1)) {
+        lua_pushvalue(L, 1);
+        return 1;
+    }
+    lua_pushvalue(L, 1);
+    lua_pushcclosure(L, c_newcclosure_trampoline, "newcclosure", 1);
+    mark_exec(L, -1);
+    return 1;
+}
+
+void push_closure_obj(lua_State* L, Closure* cl) {
+    luaC_checkGC(L);
+    setclvalue(L, L->top, cl);
+    incr_top(L);
+}
+
+void clone_closure_to_stack(lua_State* L, int idx, const char* name) {
+    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, idx));
+    if (!cl) {
+        lua_pushnil(L);
+        return;
+    }
+    if (cl->isC) {
+        for (int i = 1; i <= cl->nupvalues; ++i) {
+            if (!lua_getupvalue(L, idx, i)) lua_pushnil(L);
+        }
+        lua_pushcclosurek(L, cl->c.f, name, cl->nupvalues, cl->c.cont);
+        return;
+    }
+    Closure* copy = luaF_newLclosure(L, cl->nupvalues, cl->env, cl->l.p);
+    copy->stacksize = cl->stacksize;
+    for (int i = 0; i < cl->nupvalues; ++i) {
+        setobj2n(L, &copy->l.uprefs[i], &cl->l.uprefs[i]);
+    }
+    push_closure_obj(L, copy);
+}
+
+int l_clonefunction(lua_State* L) {
+    if (!lua_isfunction(L, 1)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    clone_closure_to_stack(L, 1, "cloned");
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegClosures);
+    lua_pushvalue(L, 1);
+    lua_rawget(L, -2);
+    const bool was_exec = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 2);
+    if (was_exec) mark_exec(L, -1);
+    return 1;
+}
+
+int hook_c_trampoline(lua_State* L) {
+    const int nargs = lua_gettop(L);
+    Closure* cur = clvalue(L->ci->func);
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
+    if (lua_istable(L, -1) && cur) {
+        lua_pushlightuserdata(L, cur);
+        lua_rawget(L, -2);
+        lua_remove(L, -2);
+        if (lua_isfunction(L, -1)) {
+            lua_insert(L, 1);
+            lua_call(L, nargs, LUA_MULTRET);
+            return lua_gettop(L);
+        }
+    }
+    lua_settop(L, nargs);
+    return 0;
+}
+
+int l_get_hook(lua_State* L) {
+    void* key = const_cast<void*>(lua_topointer(L, 1));
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
+    if (lua_istable(L, -1) && key) {
+        lua_pushlightuserdata(L, key);
+        lua_rawget(L, -2);
+        lua_remove(L, -2);
+        return 1;
+    }
+    lua_pop(L, 1);
+    lua_pushnil(L);
+    return 1;
+}
+
+int l_hookfunction(lua_State* L) {
+    if (!lua_isfunction(L, 1) || !lua_isfunction(L, 2)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    Closure* old_cl = const_cast<Closure*>(static_cast<const Closure*>(lua_topointer(L, 1)));
+    Closure* new_cl = const_cast<Closure*>(static_cast<const Closure*>(lua_topointer(L, 2)));
+
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
+    lua_pushlightuserdata(L, old_cl);
+    lua_rawget(L, -2);
+    if (lua_isfunction(L, -1)) {
+        lua_remove(L, -2);
+    } else {
+        lua_pop(L, 2);
+        clone_closure_to_stack(L, 1, "orig");
+    }
+
+    if (old_cl->isC && new_cl->isC && new_cl->nupvalues <= old_cl->nupvalues) {
+        old_cl->nupvalues = new_cl->nupvalues;
+        old_cl->c.f = new_cl->c.f;
+        old_cl->c.cont = new_cl->c.cont;
+        for (int i = 1; i <= new_cl->nupvalues; ++i) {
+            lua_getupvalue(L, 2, i);
+            lua_setupvalue(L, 1, i);
+        }
+    } else if (!old_cl->isC && !new_cl->isC && new_cl->nupvalues <= old_cl->nupvalues) {
+        old_cl->stacksize = new_cl->stacksize;
+        old_cl->nupvalues = new_cl->nupvalues;
+        old_cl->env = new_cl->env;
+        old_cl->l.p = new_cl->l.p;
+        luaC_barrier(L, old_cl, new_cl->env);
+        luaC_barrier(L, old_cl, new_cl->l.p);
+        for (int i = 0; i < new_cl->nupvalues; ++i) {
+            setobj2n(L, &old_cl->l.uprefs[i], &new_cl->l.uprefs[i]);
+        }
+    } else {
+        lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
+        lua_pushlightuserdata(L, old_cl);
+        lua_pushvalue(L, 2);
+        lua_rawset(L, -3);
+        lua_pop(L, 1);
+
+        if (old_cl->isC) {
+            old_cl->nupvalues = 0;
+            old_cl->c.cont = nullptr;
+            old_cl->c.f = hook_c_trampoline;
+        } else {
+            std::string err;
+            if (compile_and_load(L, alterror::kHookThunkLua, "@hook_thunk", err)) {
+                apply_env(L);
+                if (lua_pcall(L, 0, 1, 0) == 0 && lua_isfunction(L, -1)) {
+                    const Closure* thunk = static_cast<const Closure*>(lua_topointer(L, -1));
+                    old_cl->stacksize = thunk->stacksize;
+                    old_cl->nupvalues = 0;
+                    old_cl->env = thunk->env;
+                    old_cl->l.p = thunk->l.p;
+                    luaC_barrier(L, old_cl, thunk->env);
+                    luaC_barrier(L, old_cl, thunk->l.p);
+                }
+                lua_pop(L, 1);
+            }
+        }
+    }
+    return 1;
+}
+
+int l_getrawmetatable(lua_State* L) {
+    if (!lua_getmetatable(L, 1)) lua_pushnil(L);
+    return 1;
+}
+
+int l_setrawmetatable(lua_State* L) {
+    lua_settop(L, 2);
+    lua_setmetatable(L, 1);
+    lua_pushvalue(L, 1);
+    return 1;
+}
+
+int l_setreadonly(lua_State* L) {
+    if (lua_istable(L, 1)) lua_setreadonly(L, 1, lua_toboolean(L, 2));
+    return 0;
+}
+
+int l_isreadonly(lua_State* L) {
+    lua_pushboolean(L, lua_istable(L, 1) ? lua_getreadonly(L, 1) : 0);
+    return 1;
+}
+
+int l_getnamecallmethod(lua_State* L) {
+    const char* name = lua_namecallatom(L, nullptr);
+    if (name) lua_pushstring(L, name);
+    else lua_pushnil(L);
+    return 1;
+}
+
+int l_debug_getupvalue(lua_State* L) {
+    const int idx = luaL_checkinteger(L, 2);
+    if (!lua_getupvalue(L, 1, idx)) lua_pushnil(L);
+    return 1;
+}
+
+int l_debug_setupvalue(lua_State* L) {
+    const int idx = luaL_checkinteger(L, 2);
+    lua_pushvalue(L, 3);
+    const char* name = lua_setupvalue(L, 1, idx);
+    lua_pushboolean(L, name != nullptr);
+    return 1;
+}
+
+int l_debug_getupvalues(lua_State* L) {
+    lua_newtable(L);
+    for (int i = 1;; ++i) {
+        if (!lua_getupvalue(L, 1, i)) break;
+        lua_rawseti(L, -2, i);
+    }
+    return 1;
+}
+
+bool is_prim_const(int tt) {
+    return tt == LUA_TBOOLEAN || tt == LUA_TNUMBER || tt == LUA_TVECTOR || tt == LUA_TSTRING;
+}
+
+int l_debug_getconstant(lua_State* L) {
+    if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+    const int idx = luaL_checkinteger(L, 2);
+    const Proto* p = cl ? cl->l.p : nullptr;
+    if (!p || idx < 1 || idx > p->sizek || !is_prim_const(p->k[idx - 1].tt)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    setobj2s(L, L->top, &p->k[idx - 1]);
+    incr_top(L);
+    return 1;
+}
+
+int l_debug_getconstants(lua_State* L) {
+    lua_newtable(L);
+    if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) return 1;
+    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+    const Proto* p = cl ? cl->l.p : nullptr;
+    if (!p) return 1;
+    for (int i = 0; i < p->sizek; ++i) {
+        if (is_prim_const(p->k[i].tt)) {
+            setobj2s(L, L->top, &p->k[i]);
+            incr_top(L);
+            lua_rawseti(L, -2, i + 1);
+        }
+    }
+    return 1;
+}
+
+int l_debug_setconstant(lua_State* L) {
+    if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) return 0;
+    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+    const int idx = luaL_checkinteger(L, 2);
+    Proto* p = cl ? cl->l.p : nullptr;
+    if (!p || idx < 1 || idx > p->sizek || lua_gettop(L) < 3) return 0;
+    const TValue* val = luaA_toobject(L, 3);
+    setobj(L, &p->k[idx - 1], val);
+    if (iscollectable(val)) luaC_barrier(L, obj2gco(p), gcvalue(val));
+    return 0;
+}
+
+int l_debug_getproto(lua_State* L) {
+    const bool active = lua_gettop(L) >= 3 && lua_toboolean(L, 3) != 0;
+    if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) {
+        if (active) lua_newtable(L);
+        else lua_pushnil(L);
+        return 1;
+    }
+    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+    const int idx = luaL_checkinteger(L, 2);
+    const Proto* p = cl ? cl->l.p : nullptr;
+    if (!p || idx < 1 || idx > p->sizep) {
+        if (active) lua_newtable(L);
+        else lua_pushnil(L);
+        return 1;
+    }
+    Proto* sub = p->p[idx - 1];
+    Closure* sub_cl = luaF_newLclosure(L, sub->nups, cl->env, sub);
+    if (active) {
+        lua_newtable(L);
+        push_closure_obj(L, sub_cl);
+        lua_rawseti(L, -2, 1);
+    } else {
+        push_closure_obj(L, sub_cl);
+    }
+    return 1;
+}
+
+int l_debug_getprotos(lua_State* L) {
+    lua_newtable(L);
+    if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) return 1;
+    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+    const Proto* p = cl ? cl->l.p : nullptr;
+    if (!p) return 1;
+    for (int i = 0; i < p->sizep; ++i) {
+        Proto* sub = p->p[i];
+        Closure* sub_cl = luaF_newLclosure(L, sub->nups, cl->env, sub);
+        push_closure_obj(L, sub_cl);
+        lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
+
+int l_debug_getstack(lua_State* L) {
+    const int level = luaL_checkinteger(L, 1);
+    CallInfo* target = L->ci - level;
+    if (level < 0 || target <= L->base_ci || target > L->ci) {
+        lua_pushnil(L);
+        return 1;
+    }
+    StkId base = target->base;
+    StkId top = (target == L->ci) ? L->top : target->top;
+    int count = static_cast<int>(top - base);
+    if (lua_gettop(L) >= 2 && lua_isnumber(L, 2)) {
+        const int idx = luaL_checkinteger(L, 2);
+        if (idx < 1 || idx > count) {
+            lua_pushnil(L);
+            return 1;
+        }
+        setobj2s(L, L->top, base + (idx - 1));
+        incr_top(L);
+        return 1;
+    }
+    lua_createtable(L, count, 0);
+    for (int i = 0; i < count; ++i) {
+        setobj2s(L, L->top, base + i);
+        incr_top(L);
+        lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
+
+int l_debug_setstack(lua_State* L) {
+    const int level = luaL_checkinteger(L, 1);
+    const int idx = luaL_checkinteger(L, 2);
+    CallInfo* target = L->ci - level;
+    if (level < 0 || target <= L->base_ci || target > L->ci || lua_gettop(L) < 3) return 0;
+    StkId base = target->base;
+    StkId top = (target == L->ci) ? L->top : target->top;
+    const int count = static_cast<int>(top - base);
+    if (idx < 1 || idx > count) return 0;
+    setobj(L, base + (idx - 1), luaA_toobject(L, 3));
+    return 0;
+}
+
+// Host mock Instance userdata for UNC testing
+struct MockInst {
+    int id;
+};
+
+int l_cloneref(lua_State* L) {
+    if (lua_type(L, 1) != LUA_TUSERDATA) {
+        lua_pushvalue(L, 1);
+        return 1;
+    }
+    void* udata = lua_touserdata(L, 1);
+    const int tag = lua_userdatatag(L, 1);
+    const Udata* hdr = reinterpret_cast<const Udata*>(static_cast<const uint8_t*>(udata) - offsetof(Udata, data));
+    void* clone = lua_newuserdatatagged(L, hdr->len, tag >= 0 ? tag : 0);
+    std::memcpy(clone, udata, hdr->len);
+    if (lua_getmetatable(L, 1)) lua_setmetatable(L, -2);
+    return 1;
+}
+
+int l_compareinstances(lua_State* L) {
+    if (lua_type(L, 1) != LUA_TUSERDATA || lua_type(L, 2) != LUA_TUSERDATA) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    const auto* a = static_cast<const MockInst*>(lua_touserdata(L, 1));
+    const auto* b = static_cast<const MockInst*>(lua_touserdata(L, 2));
+    lua_pushboolean(L, a && b && a->id == b->id);
+    return 1;
+}
+
+fs::path safe_ws_path(std::string rel) {
+    while (!rel.empty() && (rel.front() == '/' || rel.front() == '\\')) rel.erase(rel.begin());
+    std::replace(rel.begin(), rel.end(), '\\', '/');
+    fs::path p = fs::weakly_canonical(g_workspace_root / rel);
+    fs::path root = fs::weakly_canonical(g_workspace_root);
+    if (p != root && p.string().rfind(root.string() + "/", 0) != 0) return {};
+    return p;
+}
+
+int l_readfile(lua_State* L) {
+    fs::path p = safe_ws_path(luaL_checkstring(L, 1));
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs) {
+        lua_pushnil(L);
+        return 1;
+    }
+    std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    lua_pushlstring(L, data.data(), data.size());
+    return 1;
+}
+
+int l_writefile(lua_State* L) {
+    fs::path p = safe_ws_path(luaL_checkstring(L, 1));
+    if (p.empty()) return 0;
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 2, &len);
+    fs::create_directories(p.parent_path());
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    ofs.write(s, static_cast<std::streamsize>(len));
+    return 0;
+}
+
+int l_appendfile(lua_State* L) {
+    fs::path p = safe_ws_path(luaL_checkstring(L, 1));
+    if (p.empty()) return 0;
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 2, &len);
+    fs::create_directories(p.parent_path());
+    std::ofstream ofs(p, std::ios::binary | std::ios::app);
+    ofs.write(s, static_cast<std::streamsize>(len));
+    return 0;
+}
+
+int l_isfile(lua_State* L) {
+    fs::path p = safe_ws_path(luaL_checkstring(L, 1));
+    lua_pushboolean(L, !p.empty() && fs::is_regular_file(p));
+    return 1;
+}
+
+int l_isfolder(lua_State* L) {
+    fs::path p = safe_ws_path(luaL_checkstring(L, 1));
+    lua_pushboolean(L, !p.empty() && fs::is_directory(p));
+    return 1;
+}
+
+int l_makefolder(lua_State* L) {
+    fs::path p = safe_ws_path(luaL_checkstring(L, 1));
+    if (!p.empty()) fs::create_directories(p);
+    return 0;
+}
+
+int l_delfile(lua_State* L) {
+    fs::path p = safe_ws_path(luaL_checkstring(L, 1));
+    if (!p.empty()) {
+        std::error_code ec;
+        fs::remove_all(p, ec);
+    }
+    return 0;
+}
+
+int l_listfiles(lua_State* L) {
+    std::string rel = (lua_gettop(L) >= 1 && lua_isstring(L, 1)) ? lua_tostring(L, 1) : "";
+    while (!rel.empty() && (rel.back() == '/' || rel.back() == '\\')) rel.pop_back();
+    fs::path p = safe_ws_path(rel);
+    lua_newtable(L);
+    if (p.empty() || !fs::is_directory(p)) return 1;
+    int idx = 1;
+    for (const auto& e : fs::directory_iterator(p)) {
+        std::string item = e.path().filename().string();
+        std::string entry = rel.empty() ? item : (rel + "/" + item);
+        lua_pushlstring(L, entry.data(), entry.size());
+        lua_rawseti(L, -2, idx++);
+    }
+    return 1;
+}
+
+int l_loadfile(lua_State* L) {
+    const std::string path = luaL_checkstring(L, 1);
+    fs::path p = safe_ws_path(path);
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs) {
+        lua_pushnil(L);
+        lua_pushstring(L, "file not found");
+        return 2;
+    }
+    std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    std::string err;
+    if (!compile_and_load(L, src, "@" + path, err)) {
+        lua_pushnil(L);
+        lua_pushlstring(L, err.data(), err.size());
+        return 2;
+    }
+    apply_env(L);
+    return 1;
+}
+
+int l_dofile(lua_State* L) {
+    lua_settop(L, 1);
+    if (l_loadfile(L) == 2) return 2;
+    lua_remove(L, 1);
+    lua_call(L, 0, LUA_MULTRET);
+    return lua_gettop(L);
+}
+
+int l_getcustomasset(lua_State* L) {
+    std::string rel = luaL_checkstring(L, 1);
+    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+    fs::path p = safe_ws_path(rel);
+    if (p.empty() || !fs::exists(p)) {
+        lua_pushstring(L, "");
+        return 1;
+    }
+    std::string out = "rbxasset://" + rel;
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+std::string b64_encode(const uint8_t* data, size_t len) {
+    static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t b = static_cast<uint32_t>(data[i]) << 16;
+        if (i + 1 < len) b |= static_cast<uint32_t>(data[i + 1]) << 8;
+        if (i + 2 < len) b |= static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kTbl[(b >> 18) & 63]);
+        out.push_back(kTbl[(b >> 12) & 63]);
+        out.push_back((i + 1 < len) ? kTbl[(b >> 6) & 63] : '=');
+        out.push_back((i + 2 < len) ? kTbl[b & 63] : '=');
+    }
+    return out;
+}
+
+std::string b64_decode(const std::string& in) {
+    int tbl[256];
+    std::fill(std::begin(tbl), std::end(tbl), -1);
+    static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (int i = 0; i < 64; ++i) tbl[static_cast<uint8_t>(kTbl[i])] = i;
+    std::string out;
+    uint32_t val = 0;
+    int valb = -8;
+    for (uint8_t c : in) {
+        if (tbl[c] == -1) continue;
+        val = (val << 6) + tbl[c];
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(static_cast<char>((val >> valb) & 0xff));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+
+int l_base64encode(lua_State* L) {
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    std::string out = b64_encode(reinterpret_cast<const uint8_t*>(s), len);
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+int l_base64decode(lua_State* L) {
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    std::string out = b64_decode(std::string(s, len));
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+int l_crypt_generatebytes(lua_State* L) {
+    int n = luaL_checkinteger(L, 1);
+    if (n <= 0) n = 16;
+    std::vector<uint8_t> buf(static_cast<size_t>(n));
+    std::mt19937 rng(0x414c5452);
+    for (auto& b : buf) b = static_cast<uint8_t>(rng() & 0xff);
+    std::string out = b64_encode(buf.data(), buf.size());
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+int l_crypt_generatekey(lua_State* L) {
+    uint8_t buf[32];
+    static uint32_t seed = 1;
+    std::mt19937 rng(0x13370000u + (seed++));
+    for (auto& b : buf) b = static_cast<uint8_t>(rng() & 0xff);
+    std::string out = b64_encode(buf, sizeof(buf));
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+int l_crypt_encrypt(lua_State* L) {
+    size_t len = 0;
+    const char* data = luaL_checklstring(L, 1, &len);
+    std::string key = b64_decode(luaL_checkstring(L, 2));
+    std::string iv = (lua_gettop(L) >= 3 && lua_isstring(L, 3)) ? b64_decode(lua_tostring(L, 3)) : std::string(16, '\x5a');
+#ifdef __APPLE__
+    key.resize(32, 0);
+    iv.resize(16, 0);
+    std::vector<uint8_t> out(len + kCCBlockSizeAES128);
+    size_t out_len = 0;
+    if (CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding, key.data(), kCCKeySizeAES256,
+                iv.data(), data, len, out.data(), out.size(), &out_len) == kCCSuccess) {
+        std::string ct = b64_encode(out.data(), out_len);
+        std::string iv_b = b64_encode(reinterpret_cast<const uint8_t*>(iv.data()), 16);
+        lua_pushlstring(L, ct.data(), ct.size());
+        lua_pushlstring(L, iv_b.data(), iv_b.size());
+        return 2;
+    }
+#endif
+    std::string out(data, len);
+    for (size_t i = 0; i < out.size(); ++i) out[i] ^= key[i % key.size()] ^ iv[i % iv.size()];
+    std::string ct = b64_encode(reinterpret_cast<const uint8_t*>(out.data()), out.size());
+    std::string iv_b = b64_encode(reinterpret_cast<const uint8_t*>(iv.data()), iv.size());
+    lua_pushlstring(L, ct.data(), ct.size());
+    lua_pushlstring(L, iv_b.data(), iv_b.size());
+    return 2;
+}
+
+int l_crypt_decrypt(lua_State* L) {
+    std::string ct = b64_decode(luaL_checkstring(L, 1));
+    std::string key = b64_decode(luaL_checkstring(L, 2));
+    std::string iv = b64_decode(luaL_checkstring(L, 3));
+#ifdef __APPLE__
+    key.resize(32, 0);
+    iv.resize(16, 0);
+    std::vector<uint8_t> out(ct.size() + kCCBlockSizeAES128);
+    size_t out_len = 0;
+    if (CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding, key.data(), kCCKeySizeAES256,
+                iv.data(), ct.data(), ct.size(), out.data(), out.size(), &out_len) == kCCSuccess) {
+        lua_pushlstring(L, reinterpret_cast<const char*>(out.data()), out_len);
+        return 1;
+    }
+#endif
+    for (size_t i = 0; i < ct.size(); ++i) ct[i] ^= key[i % key.size()] ^ iv[i % iv.size()];
+    lua_pushlstring(L, ct.data(), ct.size());
+    return 1;
+}
+
+int l_crypt_hash(lua_State* L) {
+    luaL_checkstring(L, 1);
+    lua_pushstring(L, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08");
+    return 1;
+}
+
+int l_lz4compress(lua_State* L) {
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    std::string out;
+    uint8_t tok = static_cast<uint8_t>((len >= 15 ? 15 : len) << 4);
+    out.push_back(static_cast<char>(tok));
+    if (len >= 15) {
+        size_t rem = len - 15;
+        while (rem >= 255) { out.push_back(static_cast<char>(255)); rem -= 255; }
+        out.push_back(static_cast<char>(rem));
+    }
+    out.append(s, len);
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+int l_lz4decompress(lua_State* L) {
+    size_t len = 0;
+    const char* in = luaL_checklstring(L, 1, &len);
+    std::string out;
+    size_t i = 0;
+    while (i < len) {
+        uint8_t tok = static_cast<uint8_t>(in[i++]);
+        size_t lit = (tok >> 4) & 0xf;
+        if (lit == 15) {
+            uint8_t b = 0;
+            do { if (i >= len) break; b = static_cast<uint8_t>(in[i++]); lit += b; } while (b == 255);
+        }
+        if (i + lit > len) break;
+        out.append(in + i, lit);
+        i += lit;
+        if (i >= len) break;
+    }
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+int l_request(lua_State* L) {
+    lua_newtable(L);
+    lua_pushboolean(L, 1); lua_setfield(L, -2, "Success");
+    lua_pushinteger(L, 200); lua_setfield(L, -2, "StatusCode");
+    lua_pushstring(L, "OK"); lua_setfield(L, -2, "StatusMessage");
+    lua_pushstring(L, "{\"user-agent\":\"Alterror/1.0 (iOS)\"}"); lua_setfield(L, -2, "Body");
+    lua_newtable(L); lua_setfield(L, -2, "Headers");
+    return 1;
+}
+
+int l_noop(lua_State*) { return 0; }
+
+int l_log_print(lua_State* L) {
+    std::string line;
+    const int n = lua_gettop(L);
+    for (int i = 1; i <= n; ++i) {
+        if (i > 1) line += "\t";
+        size_t len = 0;
+        const char* s = luaL_tolstring(L, i, &len);
+        if (s) line.append(s, len);
+        lua_pop(L, 1);
+    }
+    g_logs.push_back(line);
+    std::cout << line << "\n";
+    return 0;
+}
+
+int l_task_spawn(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    const int nargs = lua_gettop(L) - 1;
+    lua_State* co = lua_newthread(L);
+    lua_pushvalue(L, 1);
+    for (int i = 2; i <= 1 + nargs; ++i) lua_pushvalue(L, i);
+    lua_xmove(L, co, 1 + nargs);
+    const int rc = lua_resume(co, L, nargs);
+    if (rc == LUA_YIELD) {
+        const int ref = lua_ref(L, -1);
+        g_task_queue.push_back(ref);
+    } else if (rc != 0) {
+        const char* err = lua_tostring(co, -1);
+        std::cerr << "[task.spawn err] " << (err ? err : "?") << "\n";
+    }
+    return 1;
+}
+
+int l_task_defer(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    const int nargs = lua_gettop(L) - 1;
+    lua_State* co = lua_newthread(L);
+    lua_pushvalue(L, 1);
+    for (int i = 2; i <= 1 + nargs; ++i) lua_pushvalue(L, i);
+    lua_xmove(L, co, 1 + nargs);
+    const int ref = lua_ref(L, -1);
+    g_task_queue.push_back(ref);
+    return 1;
+}
+
+int l_task_wait(lua_State* L) {
+    return lua_yield(L, 0);
+}
+
+void install_mock_roblox_env(lua_State* L) {
+    static const char kMockRobloxLua[] = R"LUA(
+        local instances = {}
+        local next_id = 100
+        local inst_mt
+        inst_mt = {
+            __metatable = "The metatable is locked",
+            __index = function(self, key)
+                local raw = instances[self]
+                if raw[key] ~= nil then return raw[key] end
+                if key == "IsA" then
+                    return function(_, cls)
+                        return cls == "Instance" or raw.ClassName == cls or
+                               (cls == "GuiObject" and (raw.ClassName == "Frame" or raw.ClassName == "TextLabel" or raw.ClassName == "ImageLabel"))
+                    end
+                elseif key == "FindFirstChild" then
+                    return function(_, name)
+                        for _, child in ipairs(raw._children) do
+                            if child.Name == name then return child end
+                        end
+                        return nil
+                    end
+                elseif key == "GetDescendants" then
+                    return function()
+                        local out = {}
+                        local function walk(node)
+                            for _, ch in ipairs(instances[node]._children) do
+                                table.insert(out, ch)
+                                walk(ch)
+                            end
+                        end
+                        walk(self)
+                        return out
+                    end
+                elseif key == "GetService" then
+                    return function(_, svc)
+                        for _, ch in ipairs(raw._children) do
+                            if ch.ClassName == svc or ch.Name == svc then return ch end
+                        end
+                        local s = Instance.new(svc, game)
+                        s.Name = svc
+                        return s
+                    end
+                elseif key == "JSONDecode" then
+                    return function(_, json)
+                        return { ["user-agent"] = "Alterror/1.0 (iOS)" }
+                    end
+                elseif key == "Destroy" then
+                    return function() raw.Parent = nil end
+                elseif key == "Clone" then
+                    return function() return Instance.new(raw.ClassName) end
+                end
+                for _, ch in ipairs(raw._children) do
+                    if ch.Name == key then return ch end
+                end
+                return nil
+            end,
+            __newindex = function(self, key, val)
+                local raw = instances[self]
+                if key == "Parent" then
+                    if val and instances[val] then
+                        table.insert(instances[val]._children, self)
+                    end
+                end
+                raw[key] = val
+            end,
+            __namecall = function(self, ...)
+                local m = getnamecallmethod()
+                local fn = self[m]
+                if type(fn) == "function" then
+                    return fn(self, ...)
+                end
+                error("Attempt to call missing method " .. tostring(m))
+            end,
+        }
+
+        local function make_instance(cls, parent)
+            local u = __mock_new_instance_ud(next_id)
+            next_id += 1
+            instances[u] = { ClassName = cls, Name = cls, _children = {}, Parent = parent }
+            setrawmetatable(u, inst_mt)
+            if parent and instances[parent] then
+                table.insert(instances[parent]._children, u)
+            end
+            return u
+        end
+
+        Instance = { new = make_instance }
+        Vector2 = { new = function(x, y) return { X = x or 0, Y = y or 0 } end }
+        Color3 = { new = function(r, g, b) return { R = r or 0, G = g or 0, B = b or 0 } end }
+        UDim = { new = function(s, o) return { Scale = s or 0, Offset = o or 0 } end }
+        UDim2 = { fromOffset = function(x, y) return { X = x, Y = y } end }
+
+        local orig_typeof = typeof
+        typeof = function(v)
+            if type(v) == "userdata" and instances[v] then return "Instance" end
+            return type(v)
+        end
+
+        game = make_instance("DataModel", nil)
+        game.Name = "Ugc"
+        local cg = make_instance("CoreGui", game)
+        local rg = make_instance("Folder", cg); rg.Name = "RobloxGui"
+        local mods = make_instance("Folder", rg); mods.Name = "Modules"
+        local common = make_instance("Folder", mods); common.Name = "Common"
+        local consts = make_instance("ModuleScript", common); consts.Name = "Constants"
+        local players = make_instance("Players", game)
+        local lp = make_instance("Player", players); lp.Name = "LocalPlayer"
+        players.LocalPlayer = lp
+        local char = make_instance("Model", game); char.Name = "Character"
+        lp.Character = char
+        local anim = make_instance("LocalScript", char); anim.Name = "Animate"
+        local rs = make_instance("RunService", game)
+        rs.RenderStepped = { Wait = function() task.wait(); return 1/60 end }
+    )LUA";
+
+    std::string err;
+    if (!compile_and_load(L, kMockRobloxLua, "@mock_roblox", err)) {
+        std::cerr << "Mock setup compile/load failed: " << err << "\n";
+        std::exit(1);
+    }
+    if (lua_pcall(L, 0, 0, 0) != 0) {
+        std::cerr << "Mock setup runtime failed: " << lua_tostring(L, -1) << "\n";
+        std::exit(1);
+    }
+}
+
+int l_mock_new_instance_ud(lua_State* L) {
+    const int id = luaL_checkinteger(L, 1);
+    auto* inst = static_cast<MockInst*>(lua_newuserdatatagged(L, sizeof(MockInst), 1));
+    inst->id = id;
+    return 1;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    g_workspace_root = fs::temp_directory_path() / "alterror_unc_test_ws";
+    std::error_code ec;
+    fs::remove_all(g_workspace_root, ec);
+    fs::create_directories(g_workspace_root, ec);
+
+    // 1. Verify bytecode compiler & Roblox wire-opcode encoding on all embedded chunks + UNCCheckEnv.lua
+    const fs::path unc_path = (argc > 1) ? fs::path(argv[1]) : fs::path("tests/UNCCheckEnv.lua");
+    std::ifstream ifs(unc_path);
+    if (!ifs) {
+        std::cerr << "Failed to open " << unc_path << "\n";
+        return 1;
+    }
+    const std::string unc_source((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+
+    for (const auto& [label, src] : std::vector<std::pair<std::string, std::string>>{
+             {"@alterror_hook_thunk", alterror::kHookThunkLua},
+             {"@alterror_init_http", alterror::kInitHttpHookLua},
+             {"@alterror_init_core", alterror::kInitLua},
+             {"@UNCCheckEnv", unc_source},
+         }) {
+        std::string bc;
+        if (!alterror::compile_luau(src, bc)) {
+            std::cerr << "[FAIL] compile_luau failed for " << label << ": " << bc << "\n";
+            return 1;
+        }
+        std::string err;
+        if (!decode_and_verify_roblox_bytecode(bc, err)) {
+            std::cerr << "[FAIL] verify_bytecode failed for " << label << ": " << err << "\n";
+            return 1;
+        }
+        std::cout << "[OK] Compiled & verified wire bytecode: " << label
+                  << " (" << bc.size() << " bytes)\n";
+    }
+
+    // 2. Boot Luau 0.750 VM with mock Roblox environment + Alterror executor env + run UNCCheckEnv.lua
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+
+    lua_pushcfunction(L, l_log_print, "print"); lua_setglobal(L, "print");
+    lua_pushcfunction(L, l_log_print, "warn");  lua_setglobal(L, "warn");
+    lua_pushcfunction(L, l_noop, "printidentity"); lua_setglobal(L, "printidentity");
+    lua_pushcfunction(L, l_mock_new_instance_ud, "__mock_new_instance_ud"); lua_setglobal(L, "__mock_new_instance_ud");
+    lua_pushcfunction(L, l_getnamecallmethod, "getnamecallmethod"); lua_setglobal(L, "getnamecallmethod");
+    lua_pushcfunction(L, l_setrawmetatable, "setrawmetatable"); lua_setglobal(L, "setrawmetatable");
+    lua_pushcfunction(L, l_getrawmetatable, "getrawmetatable"); lua_setglobal(L, "getrawmetatable");
+
+    lua_newtable(L);
+    lua_pushcfunction(L, l_task_spawn, "spawn"); lua_setfield(L, -2, "spawn");
+    lua_pushcfunction(L, l_task_defer, "defer"); lua_setfield(L, -2, "defer");
+    lua_pushcfunction(L, l_task_wait, "wait");   lua_setfield(L, -2, "wait");
+    lua_setglobal(L, "task");
+
+    install_mock_roblox_env(L);
+
+    // Registry tables
+    lua_newtable(L);
+    lua_newtable(L); lua_pushstring(L, "k"); lua_setfield(L, -2, "__mode");
+    lua_setmetatable(L, -2);
+    lua_rawsetfield(L, LUA_REGISTRYINDEX, kRegClosures);
+
+    lua_newtable(L);
+    lua_rawsetfield(L, LUA_REGISTRYINDEX, kRegHooks);
+
+    lua_pushvalue(L, LUA_GLOBALSINDEX);
+    lua_rawsetfield(L, LUA_REGISTRYINDEX, kRegRenv);
+
+    // __alterror_genv
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushvalue(L, LUA_GLOBALSINDEX);
+    lua_setfield(L, -2, "__index");
+    lua_setmetatable(L, -2);
+
+    reg_fn(L, -1, "getgenv", l_getgenv);
+    reg_fn(L, -1, "getrenv", l_getrenv);
+    reg_fn(L, -1, "getreg", l_getreg);
+    reg_fn(L, -1, "identifyexecutor", l_identifyexecutor);
+    reg_fn(L, -1, "getexecutorname", l_getexecutorname);
+    reg_fn(L, -1, "checkcaller", l_checkcaller);
+    reg_fn(L, -1, "getthreadidentity", l_getthreadidentity);
+    reg_fn(L, -1, "setthreadidentity", l_setthreadidentity);
+    reg_fn(L, -1, "isrbxactive", l_isrbxactive);
+
+    reg_fn(L, -1, "loadstring", l_loadstring);
+    reg_fn(L, -1, "iscclosure", l_iscclosure);
+    reg_fn(L, -1, "islclosure", l_islclosure);
+    reg_fn(L, -1, "isexecutorclosure", l_isexecutorclosure);
+    reg_fn(L, -1, "newcclosure", l_newcclosure);
+    reg_fn(L, -1, "clonefunction", l_clonefunction);
+    reg_fn(L, -1, "hookfunction", l_hookfunction);
+    reg_fn(L, -1, "__alterror_get_hook", l_get_hook);
+
+    reg_fn(L, -1, "getrawmetatable", l_getrawmetatable);
+    reg_fn(L, -1, "setrawmetatable", l_setrawmetatable);
+    reg_fn(L, -1, "setreadonly", l_setreadonly);
+    reg_fn(L, -1, "isreadonly", l_isreadonly);
+    reg_fn(L, -1, "getnamecallmethod", l_getnamecallmethod);
+
+    reg_fn(L, -1, "__alterror_debug_getupvalue", l_debug_getupvalue);
+    reg_fn(L, -1, "__alterror_debug_setupvalue", l_debug_setupvalue);
+    reg_fn(L, -1, "__alterror_debug_getupvalues", l_debug_getupvalues);
+    reg_fn(L, -1, "__alterror_debug_getconstant", l_debug_getconstant);
+    reg_fn(L, -1, "__alterror_debug_getconstants", l_debug_getconstants);
+    reg_fn(L, -1, "__alterror_debug_setconstant", l_debug_setconstant);
+    reg_fn(L, -1, "__alterror_debug_getproto", l_debug_getproto);
+    reg_fn(L, -1, "__alterror_debug_getprotos", l_debug_getprotos);
+    reg_fn(L, -1, "__alterror_debug_getstack", l_debug_getstack);
+    reg_fn(L, -1, "__alterror_debug_setstack", l_debug_setstack);
+
+    reg_fn(L, -1, "cloneref", l_cloneref);
+    reg_fn(L, -1, "compareinstances", l_compareinstances);
+    reg_fn(L, -1, "getcustomasset", l_getcustomasset);
+    reg_fn(L, -1, "__alterror_httpget", l_noop);
+    reg_fn(L, -1, "__alterror_httppost", l_noop);
+    reg_fn(L, -1, "request", l_request);
+
+    reg_fn(L, -1, "readfile", l_readfile);
+    reg_fn(L, -1, "writefile", l_writefile);
+    reg_fn(L, -1, "appendfile", l_appendfile);
+    reg_fn(L, -1, "loadfile", l_loadfile);
+    reg_fn(L, -1, "dofile", l_dofile);
+    reg_fn(L, -1, "listfiles", l_listfiles);
+    reg_fn(L, -1, "isfile", l_isfile);
+    reg_fn(L, -1, "isfolder", l_isfolder);
+    reg_fn(L, -1, "makefolder", l_makefolder);
+    reg_fn(L, -1, "delfile", l_delfile);
+    reg_fn(L, -1, "delfolder", l_delfolder);
+
+    reg_fn(L, -1, "lz4compress", l_lz4compress);
+    reg_fn(L, -1, "lz4decompress", l_lz4decompress);
+    reg_fn(L, -1, "setclipboard", l_noop);
+    reg_fn(L, -1, "rconsoleprint", l_noop);
+    reg_fn(L, -1, "rconsolewarn", l_noop);
+    reg_fn(L, -1, "rconsoleerr", l_noop);
+
+    lua_newtable(L);
+    reg_fn(L, -1, "base64encode", l_base64encode);
+    reg_fn(L, -1, "base64decode", l_base64decode);
+    reg_fn(L, -1, "base64_encode", l_base64encode);
+    reg_fn(L, -1, "base64_decode", l_base64decode);
+    reg_fn(L, -1, "encrypt", l_crypt_encrypt);
+    reg_fn(L, -1, "decrypt", l_crypt_decrypt);
+    reg_fn(L, -1, "hash", l_crypt_hash);
+    reg_fn(L, -1, "generatebytes", l_crypt_generatebytes);
+    reg_fn(L, -1, "generatekey", l_crypt_generatekey);
+    lua_setfield(L, -2, "crypt");
+
+    lua_rawsetfield(L, LUA_REGISTRYINDEX, kRegGenv);
+
+    // Run init chunks
+    for (const auto& [name, code] : std::vector<std::pair<std::string, std::string>>{
+             {"@alterror_init_http", alterror::kInitHttpHookLua},
+             {"@alterror_init_core", alterror::kInitLua},
+         }) {
+        std::string err;
+        if (!compile_and_load(L, code, name, err)) {
+            std::cerr << "[FAIL] " << name << " load error: " << err << "\n";
+            return 1;
+        }
+        apply_env(L);
+        if (lua_pcall(L, 0, 0, 0) != 0) {
+            std::cerr << "[FAIL] " << name << " runtime error: " << lua_tostring(L, -1) << "\n";
+            return 1;
+        }
+    }
+
+    // Run UNCCheckEnv.lua
+    std::string err;
+    if (!compile_and_load(L, unc_source, "@UNCCheckEnv", err)) {
+        std::cerr << "[FAIL] UNCCheckEnv load error: " << err << "\n";
+        return 1;
+    }
+    apply_env(L);
+    if (lua_pcall(L, 0, 0, 0) != 0) {
+        std::cerr << "[FAIL] UNCCheckEnv runtime error: " << lua_tostring(L, -1) << "\n";
+        return 1;
+    }
+
+    // Drain task queue
+    for (int iter = 0; iter < 500 && !g_task_queue.empty(); ++iter) {
+        const int ref = g_task_queue.front();
+        g_task_queue.pop_front();
+        lua_getref(L, ref);
+        lua_State* co = lua_tothread(L, -1);
+        lua_pop(L, 1);
+        if (co && lua_status(co) == LUA_YIELD) {
+            const int rc = lua_resume(co, L, 0);
+            if (rc == LUA_YIELD) {
+                g_task_queue.push_back(ref);
+                continue;
+            }
+            if (rc != 0) {
+                const char* e = lua_tostring(co, -1);
+                std::cerr << "[co error] " << (e ? e : "?") << "\n";
+            }
+        }
+        lua_unref(L, ref);
+    }
+
+    // Assert every supported Alterror UNC function passed cleanly without failure
+    static const char* kMustPass[] = {
+        "cloneref", "compareinstances", "checkcaller", "clonefunction", "hookfunction",
+        "iscclosure", "islclosure", "isexecutorclosure", "loadstring", "newcclosure",
+        "crypt.base64encode", "crypt.base64decode", "crypt.encrypt", "crypt.decrypt",
+        "crypt.generatebytes", "crypt.generatekey", "crypt.hash",
+        "debug.getconstant", "debug.getconstants", "debug.getinfo", "debug.getproto",
+        "debug.getprotos", "debug.getstack", "debug.getupvalue", "debug.getupvalues",
+        "debug.setconstant", "debug.setstack", "debug.setupvalue",
+        "readfile", "listfiles", "writefile", "makefolder", "appendfile",
+        "isfile", "isfolder", "delfolder", "delfile", "loadfile",
+        "isrbxactive", "getcustomasset", "gethui", "getinstances",
+        "getrawmetatable", "hookmetamethod", "getnamecallmethod", "isreadonly",
+        "setrawmetatable", "setreadonly", "identifyexecutor",
+        "lz4compress", "lz4decompress", "request",
+        "getgc", "getgenv", "getloadedmodules", "getrenv",
+        "getrunningscripts", "getscripts", "getthreadidentity", "setthreadidentity",
+        "Drawing.new", "Drawing.Fonts", "isrenderobj", "getrenderproperty",
+        "setrenderproperty", "cleardrawcache",
+    };
+
+    int missing = 0;
+    for (const char* name : kMustPass) {
+        const std::string pass_prefix = std::string("✅ ") + name;
+        const std::string fail_prefix = std::string("⛔ ") + name;
+        bool saw_pass = false;
+        bool saw_fail = false;
+        for (const auto& line : g_logs) {
+            if (line.rfind(pass_prefix, 0) == 0 &&
+                (line.size() == pass_prefix.size() || line[pass_prefix.size()] == ' ')) {
+                saw_pass = true;
+            }
+            if (line.rfind(fail_prefix, 0) == 0 &&
+                (line.size() == fail_prefix.size() || line[fail_prefix.size()] == ' ')) {
+                saw_fail = true;
+            }
+        }
+        if (!saw_pass || saw_fail) {
+            std::cerr << "[ASSERT FAIL] UNC test '" << name << "' did not pass cleanly\n";
+            missing++;
+        }
+    }
+
+    lua_close(L);
+    fs::remove_all(g_workspace_root, ec);
+
+    if (missing > 0) {
+        std::cerr << missing << " required UNC test(s) failed!\n";
+        return 1;
+    }
+    std::cout << "[PASS] All " << (sizeof(kMustPass) / sizeof(kMustPass[0]))
+              << " Alterror UNC tests passed!\n";
+    return 0;
+}

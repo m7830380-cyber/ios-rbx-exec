@@ -1,0 +1,416 @@
+#pragma once
+
+namespace alterror {
+
+inline constexpr const char kHookThunkLua[] =
+    "return function(...) return __alterror_get_hook(debug.info(1, 'f'))(...) end";
+
+inline constexpr const char kInitHttpHookLua[] = R"LUA(
+local mt = getrawmetatable(game)
+if type(mt) == "table" then
+    setreadonly(mt, false)
+    local orig_namecall = mt.__namecall
+    local orig_index = mt.__index
+
+    mt.__namecall = function(self, ...)
+        if self == game and checkcaller() then
+            local method = getnamecallmethod()
+            if method == "HttpGet" or method == "HttpGetAsync" then
+                return __alterror_httpget(...)
+            elseif method == "HttpPost" or method == "HttpPostAsync" then
+                return __alterror_httppost(...)
+            elseif method == "GetObjects" then
+                local id = ...
+                return { game:GetService("InsertService"):LoadLocalAsset(id) }
+            end
+        end
+        return orig_namecall(self, ...)
+    end
+
+    mt.__index = function(self, key)
+        if self == game and checkcaller() then
+            if key == "HttpGet" or key == "HttpGetAsync" then
+                return function(a, b, ...)
+                    if a == game then
+                        return __alterror_httpget(b, ...)
+                    end
+                    return __alterror_httpget(a, b, ...)
+                end
+            elseif key == "HttpPost" or key == "HttpPostAsync" then
+                return function(a, b, ...)
+                    if a == game then
+                        return __alterror_httppost(b, ...)
+                    end
+                    return __alterror_httppost(a, b, ...)
+                end
+            elseif key == "GetObjects" then
+                return function(_, id)
+                    return { game:GetService("InsertService"):LoadLocalAsset(id) }
+                end
+            end
+        end
+        return orig_index(self, key)
+    end
+
+    setreadonly(mt, true)
+end
+)LUA";
+
+inline constexpr const char kInitLua[] = R"LUA(
+local genv = getgenv()
+local renv = getrenv()
+
+-- Isolate executor _G / shared from renv._G
+genv._G = {}
+genv.shared = {}
+
+-- Readonly helpers
+genv.make_writeable = function(t) setreadonly(t, false) end
+genv.make_readonly = function(t) setreadonly(t, true) end
+
+-- hookmetamethod
+genv.hookmetamethod = function(obj, method, hook)
+    local mt = getrawmetatable(obj)
+    assert(type(mt) == "table", "object has no metatable")
+    local was_ro = isreadonly(mt)
+    setreadonly(mt, false)
+    local orig = mt[method]
+    local res = hookfunction(orig, hook)
+    if was_ro then setreadonly(mt, true) end
+    return res
+end
+
+-- Closure / environment aliases
+genv.replaceclosure = hookfunction
+genv.checkclosure = isexecutorclosure
+genv.isourclosure = isexecutorclosure
+genv.getidentity = getthreadidentity
+genv.getthreadcontext = getthreadidentity
+genv.setidentity = setthreadidentity
+genv.setthreadcontext = setthreadidentity
+genv.isgameactive = isrbxactive
+
+-- base64 / crypt / http aliases
+genv.base64_encode = crypt.base64encode
+genv.base64_decode = crypt.base64decode
+genv.base64 = {
+    encode = crypt.base64encode,
+    decode = crypt.base64decode,
+}
+crypt.base64 = {
+    encode = crypt.base64encode,
+    decode = crypt.base64decode,
+}
+genv.http_request = request
+genv.http = { request = request }
+genv.toclipboard = setclipboard
+genv.consoleprint = rconsoleprint
+genv.rconsoleinfo = rconsoleprint
+genv.rconsoleclear = function() end
+genv.consoleclear = genv.rconsoleclear
+genv.rconsolecreate = function() end
+genv.consolecreate = genv.rconsolecreate
+genv.rconsoledestroy = function() end
+genv.consoledestroy = genv.rconsoledestroy
+genv.rconsoleinput = function() return "" end
+genv.consoleinput = genv.rconsoleinput
+genv.rconsolename = function() end
+genv.rconsolesettitle = genv.rconsolename
+genv.consolesettitle = genv.rconsolename
+genv.setfpscap = function() end
+genv.getfpscap = function() return 60 end
+genv.queue_on_teleport = function() end
+genv.queueonteleport = genv.queue_on_teleport
+genv.getcallingscript = function() return nil end
+
+-- gethui
+genv.gethui = function()
+    local ok, cg = pcall(function() return game:GetService("CoreGui") end)
+    if ok and cg then return cg end
+    return game
+end
+
+-- Instance helpers
+genv.fireproximityprompt = function(pp)
+    if typeof(pp) == "Instance" and pp:IsA("ProximityPrompt") then
+        pp:InputHoldBegin()
+        task.wait(pp.HoldDuration or 0)
+        pp:InputHoldEnd()
+    end
+end
+
+genv.fireclickdetector = function(cd, dist)
+end
+
+genv.firetouchinterest = function(p1, p2, toggle)
+end
+
+genv.getinstances = function()
+    local list = {}
+    for _, v in ipairs(game:GetDescendants()) do
+        table.insert(list, v)
+    end
+    return list
+end
+
+genv.getnilinstances = function()
+    return {}
+end
+
+genv.getscripts = function()
+    local list = {}
+    for _, v in ipairs(game:GetDescendants()) do
+        if v:IsA("LocalScript") or v:IsA("ModuleScript") then
+            table.insert(list, v)
+        end
+    end
+    return list
+end
+
+genv.getrunningscripts = genv.getscripts
+genv.getloadedmodules = function()
+    local list = {}
+    for _, v in ipairs(game:GetDescendants()) do
+        if v:IsA("ModuleScript") then
+            table.insert(list, v)
+        end
+    end
+    return list
+end
+
+genv.getsenv = function(scr)
+    return {}
+end
+
+genv.getgc = function(includeTables)
+    local out = {}
+    for _, v in pairs(renv) do
+        if type(v) == "function" or (includeTables and type(v) == "table") then
+            table.insert(out, v)
+        end
+    end
+    for _, v in pairs(genv) do
+        if type(v) == "function" or (includeTables and type(v) == "table") then
+            table.insert(out, v)
+        end
+    end
+    return out
+end
+
+genv.getconnections = function(sig)
+    return {}
+end
+
+-- cache library
+genv.cache = {
+    invalidate = function(obj) end,
+    iscached = function(obj) return typeof(obj) == "Instance" end,
+    replace = function(obj, newObj) end,
+}
+
+-- debug library extensions
+if type(debug) == "table" then
+    local dbg = {}
+    for k, v in pairs(debug) do dbg[k] = v end
+    dbg.getmetatable = getrawmetatable
+    dbg.setmetatable = setrawmetatable
+    dbg.getupvalue = __alterror_debug_getupvalue
+    dbg.setupvalue = __alterror_debug_setupvalue
+    dbg.getupvalues = __alterror_debug_getupvalues
+    dbg.getconstant = __alterror_debug_getconstant
+    dbg.getconstants = __alterror_debug_getconstants
+    dbg.setconstant = __alterror_debug_setconstant
+    dbg.getproto = __alterror_debug_getproto
+    dbg.getprotos = __alterror_debug_getprotos
+    dbg.getstack = __alterror_debug_getstack
+    dbg.setstack = __alterror_debug_setstack
+    dbg.getinfo = function(fn)
+        local target = fn
+        if type(target) == "number" then
+            target = target + 1
+        end
+        local s, l, n, f, a, v = debug.info(target, "slnfa")
+        local nups = 0
+        if type(f) == "function" then
+            local up = __alterror_debug_getupvalues(f)
+            for _ in pairs(up) do
+                nups = nups + 1
+            end
+        end
+        return {
+            source = s or "",
+            short_src = s or "",
+            currentline = l or 0,
+            name = n or "",
+            func = f,
+            numparams = a or 0,
+            is_vararg = v and 1 or 0,
+            nups = nups,
+            what = type(f) == "function" and (iscclosure(f) and "C" or "Lua") or "Lua",
+        }
+    end
+    genv.debug = dbg
+end
+
+-- Drawing library backed by CoreGui ScreenGui
+do
+    local drawing_objs = setmetatable({}, { __mode = "k" })
+    local drawing_gui = nil
+    local function get_drawing_gui()
+        if drawing_gui and drawing_gui.Parent then return drawing_gui end
+        local ok, sg = pcall(function()
+            local g = Instance.new("ScreenGui")
+            g.Name = "AlterrorDrawing"
+            g.IgnoreGuiInset = true
+            g.ResetOnSpawn = false
+            g.DisplayOrder = 999999
+            g.Parent = genv.gethui()
+            return g
+        end)
+        if ok and sg then
+            drawing_gui = sg
+            return sg
+        end
+        return nil
+    end
+
+    local function new_drawing(kind)
+        local gui = get_drawing_gui()
+        local props = {
+            Visible = false,
+            ZIndex = 1,
+            Transparency = 1,
+            Color = Color3.new(1, 1, 1),
+            Thickness = 1,
+            Filled = false,
+            Size = kind == "Text" and 16 or Vector2.new(0, 0),
+            Position = Vector2.new(0, 0),
+            From = Vector2.new(0, 0),
+            To = Vector2.new(0, 0),
+            Radius = 0,
+            NumSides = 32,
+            Text = "",
+            TextBounds = Vector2.new(0, 0),
+            Font = 0,
+            Center = false,
+            Outline = false,
+            OutlineColor = Color3.new(0, 0, 0),
+            Data = "",
+            Rounding = 0,
+            PointA = Vector2.new(0, 0),
+            PointB = Vector2.new(0, 0),
+            PointC = Vector2.new(0, 0),
+            PointD = Vector2.new(0, 0),
+        }
+
+        local inst = nil
+        pcall(function()
+            if kind == "Text" then
+                inst = Instance.new("TextLabel")
+                inst.BackgroundTransparency = 1
+                inst.TextColor3 = props.Color
+                inst.TextSize = 16
+            elseif kind == "Image" then
+                inst = Instance.new("ImageLabel")
+                inst.BackgroundTransparency = 1
+            else
+                inst = Instance.new("Frame")
+                inst.BorderSizePixel = 0
+                if kind == "Circle" then
+                    local uc = Instance.new("UICorner")
+                    uc.CornerRadius = UDim.new(1, 0)
+                    uc.Parent = inst
+                end
+            end
+            inst.Visible = false
+            if gui then
+                inst.Parent = gui
+            end
+        end)
+
+        local obj = {}
+        local function sync()
+            if not inst or not inst.Parent then return end
+            pcall(function()
+                inst.Visible = props.Visible
+                inst.ZIndex = props.ZIndex
+                if kind == "Square" then
+                    inst.Position = UDim2.fromOffset(props.Position.X, props.Position.Y)
+                    inst.Size = UDim2.fromOffset(props.Size.X, props.Size.Y)
+                    inst.BackgroundColor3 = props.Color
+                    inst.BackgroundTransparency = 1 - props.Transparency
+                elseif kind == "Circle" then
+                    local d = props.Radius * 2
+                    inst.Position = UDim2.fromOffset(props.Position.X - props.Radius, props.Position.Y - props.Radius)
+                    inst.Size = UDim2.fromOffset(d, d)
+                    inst.BackgroundColor3 = props.Color
+                    inst.BackgroundTransparency = 1 - props.Transparency
+                elseif kind == "Text" then
+                    inst.Position = UDim2.fromOffset(props.Position.X, props.Position.Y)
+                    inst.Text = props.Text
+                    inst.TextColor3 = props.Color
+                    inst.TextTransparency = 1 - props.Transparency
+                    inst.TextSize = type(props.Size) == "number" and props.Size or 16
+                elseif kind == "Line" then
+                    local dx = props.To.X - props.From.X
+                    local dy = props.To.Y - props.From.Y
+                    local len = math.sqrt(dx * dx + dy * dy)
+                    inst.AnchorPoint = Vector2.new(0.5, 0.5)
+                    inst.Position = UDim2.fromOffset((props.From.X + props.To.X) / 2, (props.From.Y + props.To.Y) / 2)
+                    inst.Size = UDim2.fromOffset(len, math.max(1, props.Thickness))
+                    inst.Rotation = math.deg(math.atan2(dy, dx))
+                    inst.BackgroundColor3 = props.Color
+                    inst.BackgroundTransparency = 1 - props.Transparency
+                end
+            end)
+        end
+
+        local mt = {
+            __index = function(_, k)
+                if k == "Remove" or k == "Destroy" then
+                    return function()
+                        drawing_objs[obj] = nil
+                        if inst then inst:Destroy(); inst = nil end
+                    end
+                end
+                return props[k]
+            end,
+            __newindex = function(_, k, v)
+                props[k] = v
+                sync()
+            end,
+        }
+        setmetatable(obj, mt)
+        drawing_objs[obj] = true
+        return obj
+    end
+
+    genv.Drawing = {
+        new = new_drawing,
+        Fonts = { UI = 0, System = 1, Plex = 2, Monospace = 3 },
+    }
+    genv.cleardrawcache = function()
+        for obj in pairs(drawing_objs) do
+            pcall(function() obj:Remove() end)
+        end
+    end
+    genv.isrenderobj = function(o)
+        return drawing_objs[o] == true
+    end
+    genv.getrenderproperty = function(o, k)
+        return o[k]
+    end
+    genv.setrenderproperty = function(o, k, v)
+        o[k] = v
+    end
+end
+
+-- WebSocket stub/wrapper
+genv.WebSocket = {
+    connect = function(url)
+        error("WebSocket not connected: " .. tostring(url))
+    end,
+}
+)LUA";
+
+} // namespace alterror

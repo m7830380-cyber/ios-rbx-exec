@@ -1,5 +1,6 @@
 #include "env.hpp"
 #include "compiler.hpp"
+#include "init_scripts.hpp"
 #include "offsets.hpp"
 
 #include <CommonCrypto/CommonCryptor.h>
@@ -44,6 +45,68 @@ constexpr int LUA_TTHREAD        = 9;
 constexpr const char* kRegGenv     = "__alterror_genv";
 constexpr const char* kRegRenv     = "__alterror_renv";
 constexpr const char* kRegClosures = "__alterror_closures";
+constexpr const char* kRegHooks    = "__alterror_hooks";
+
+struct TempBuffer {
+    lua_State* L = nullptr;
+    void** data = nullptr;
+    size_t count = 0;
+};
+
+struct StringsAccessor {
+    lua_State* L = nullptr;
+    TempBuffer* buf = nullptr;
+    void* owner_proto = nullptr;
+};
+
+struct ProtosAccessor {
+    TempBuffer* all_protos = nullptr;
+    void* unk_08 = nullptr;
+    void* unk_10 = nullptr;
+    TempBuffer hash_tb{};
+};
+
+// Verified offsets inside RobloxLib 2.750.2040 Luau structs
+namespace rbx_struct {
+    constexpr size_t state_global     = 0x18;
+    constexpr size_t state_base       = 0x20;
+    constexpr size_t state_stack_last = 0x28;
+    constexpr size_t state_ci         = 0x30;
+    constexpr size_t state_top        = 0x38;
+    constexpr size_t state_base_ci    = 0x50;
+    constexpr size_t state_gt         = 0x68;
+
+    constexpr size_t ci_size          = 0x30;
+    constexpr size_t ci_base          = 0x00;
+    constexpr size_t ci_func          = 0x10;
+    constexpr size_t ci_top           = 0x18;
+
+    constexpr size_t gc_marked        = 0x02;
+    constexpr uint8_t bit_black       = 0x04;
+    constexpr uint8_t bit_white       = 0x03;
+
+    constexpr size_t cl_isC           = 0x03;
+    constexpr size_t cl_stacksize     = 0x04;
+    constexpr size_t cl_nupvalues     = 0x05;
+    constexpr size_t cl_env           = 0x10;
+    constexpr size_t cl_l_p           = 0x18;
+    constexpr size_t cl_l_uprefs      = 0x20;
+    constexpr size_t cl_c_cont        = 0x20;
+    constexpr size_t cl_c_f           = 0x28;
+
+    constexpr size_t proto_source     = 0x08;
+    constexpr size_t proto_nups       = 0x06;
+    constexpr size_t proto_k          = 0x60;
+    constexpr size_t proto_p          = 0x90;
+    constexpr size_t proto_id         = 0x98;
+    constexpr size_t proto_sizep      = 0x9c;
+    constexpr size_t proto_sizek      = 0xa8;
+    constexpr size_t proto_bc_id2     = 0xcc;
+    constexpr size_t global_bc_id_off = 0x5588;
+
+    constexpr size_t tvalue_size      = 16;
+    constexpr size_t tvalue_tt_off    = 12;
+}
 
 struct Api {
     uintptr_t base = 0;
@@ -87,6 +150,7 @@ struct Api {
     int         (*getmetatable)(lua_State*, int) = nullptr;
     void        (*getfenv)(lua_State*, int) = nullptr;
     void        (*setreadonly)(lua_State*, int, int) = nullptr;
+    int         (*getreadonly)(lua_State*, int) = nullptr;
     const char* (*getupvalue)(lua_State*, int, int) = nullptr;
     const char* (*setupvalue)(lua_State*, int, int) = nullptr;
     void        (*settable)(lua_State*, int) = nullptr;
@@ -104,7 +168,8 @@ struct Api {
     void*       (*newproto)(lua_State*) = nullptr;
     void*       (*newlclosure)(lua_State*, int, void*, void*) = nullptr;
     void*       (*newlstr)(lua_State*, const char*, size_t) = nullptr;
-    void        (*read_proto)(lua_State*, void*, int, int, const void*, const void*, const void*, int, const char*, size_t, size_t*) = nullptr;
+    void        (*barrierf)(lua_State*, void*, void*) = nullptr;
+    void        (*read_proto)(lua_State*, void*, int, int, const uint8_t*, const StringsAccessor*, const ProtosAccessor*, void*, void*, const char*, size_t*) = nullptr;
     void        (*stdout_printf)(int, const char*, ...) = nullptr;
 };
 
@@ -159,6 +224,7 @@ void init_api(uintptr_t base) {
     g_api.getmetatable      = resolve<decltype(g_api.getmetatable)>(base, rbx::offsets::luau::lua_getmetatable);
     g_api.getfenv           = resolve<decltype(g_api.getfenv)>(base, rbx::offsets::luau::lua_getfenv);
     g_api.setreadonly       = resolve<decltype(g_api.setreadonly)>(base, rbx::offsets::luau::lua_setreadonly);
+    g_api.getreadonly       = resolve<decltype(g_api.getreadonly)>(base, rbx::offsets::luau::lua_getreadonly);
     g_api.getupvalue        = resolve<decltype(g_api.getupvalue)>(base, rbx::offsets::luau::lua_getupvalue);
     g_api.setupvalue        = resolve<decltype(g_api.setupvalue)>(base, rbx::offsets::luau::lua_setupvalue);
     g_api.settable          = resolve<decltype(g_api.settable)>(base, rbx::offsets::luau::lua_settable);
@@ -176,8 +242,40 @@ void init_api(uintptr_t base) {
     g_api.newproto          = resolve<decltype(g_api.newproto)>(base, rbx::offsets::luau::luaF_newproto);
     g_api.newlclosure       = resolve<decltype(g_api.newlclosure)>(base, rbx::offsets::luau::luaF_newLclosure);
     g_api.newlstr           = resolve<decltype(g_api.newlstr)>(base, rbx::offsets::luau::luaS_newlstr);
+    g_api.barrierf          = resolve<decltype(g_api.barrierf)>(base, rbx::offsets::luau::luaC_barrierf);
     g_api.read_proto        = resolve<decltype(g_api.read_proto)>(base, rbx::offsets::luau::read_proto);
     g_api.stdout_printf     = resolve<decltype(g_api.stdout_printf)>(base, rbx::offsets::luau::stdout_printf);
+}
+
+inline void gc_barrier(lua_State* L, void* parent, void* child) {
+    if (!parent || !child || !g_api.barrierf) return;
+    const uint8_t p_mark = *reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(parent) + rbx_struct::gc_marked);
+    const uint8_t c_mark = *reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(child) + rbx_struct::gc_marked);
+    if ((p_mark & rbx_struct::bit_black) && (c_mark & rbx_struct::bit_white)) {
+        g_api.barrierf(L, parent, child);
+    }
+}
+
+inline void push_raw_tvalue(lua_State* L, const void* tv_ptr) {
+    g_api.pushnil(L);
+    uint8_t* top = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<uintptr_t>(L) + rbx_struct::state_top);
+    std::memcpy(top - rbx_struct::tvalue_size, tv_ptr, rbx_struct::tvalue_size);
+}
+
+inline void push_gc_closure(lua_State* L, void* cl) {
+    g_api.pushnil(L);
+    uint8_t* slot = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<uintptr_t>(L) + rbx_struct::state_top)
+                    - rbx_struct::tvalue_size;
+    *reinterpret_cast<void**>(slot) = cl;
+    *reinterpret_cast<int32_t*>(slot + rbx_struct::tvalue_tt_off) = LUA_TFUNCTION;
+}
+
+inline const uint8_t* stack_tvalue_at(lua_State* L, int idx) {
+    const int top_idx = g_api.gettop(L);
+    if (idx < 1 || idx > top_idx) return nullptr;
+    const uint8_t* base_tv = *reinterpret_cast<const uint8_t* const*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_base);
+    return base_tv + static_cast<size_t>(idx - 1) * rbx_struct::tvalue_size;
 }
 
 inline void pop(lua_State* L, int n) {
@@ -261,6 +359,30 @@ int l_checkcaller(lua_State* L) {
     return 1;
 }
 
+int l_getthreadidentity(lua_State* L) {
+    const uintptr_t es = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx::offsets::extraspace::lua_state_off);
+    const int32_t id = es ? *reinterpret_cast<const int32_t*>(es + rbx::offsets::extraspace::identity) : 0;
+    g_api.pushinteger(L, id);
+    return 1;
+}
+
+int l_setthreadidentity(lua_State* L) {
+    const int32_t id = g_api.tointegerx(L, 1, nullptr);
+    const uintptr_t es = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx::offsets::extraspace::lua_state_off);
+    if (es) {
+        *reinterpret_cast<int32_t*>(es + rbx::offsets::extraspace::identity) = id;
+        if (id >= 1 && id <= 13) {
+            const auto* cap_tbl = reinterpret_cast<const uint64_t*>(
+                g_api.base + rbx::offsets::identity::cap_table);
+            *reinterpret_cast<uint64_t*>(es + rbx::offsets::extraspace::capabilities) =
+                (id >= 8) ? rbx::offsets::identity::executor_caps : cap_tbl[id - 1];
+        }
+    }
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Compilation & Closures
 // ---------------------------------------------------------------------------
@@ -312,23 +434,35 @@ int l_isexecutorclosure(lua_State* L) {
         g_api.pushboolean(L, 0);
         return 1;
     }
+    bool found = false;
     g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegClosures);
     if (g_api.type(L, -1) == LUA_TTABLE) {
         g_api.pushvalue(L, 1);
         g_api.rawget(L, -2);
-        const bool found = (g_api.type(L, -1) == LUA_TBOOLEAN && g_api.toboolean(L, -1) != 0);
-        pop(L, 2);
-        g_api.pushboolean(L, found ? 1 : 0);
-        return 1;
+        found = (g_api.type(L, -1) == LUA_TBOOLEAN && g_api.toboolean(L, -1) != 0);
+        pop(L, 1);
     }
     pop(L, 1);
-    g_api.pushboolean(L, 0);
+
+    if (!found && !g_api.iscfunction(L, 1)) {
+        const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+        g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegGenv);
+        const void* genv_tbl = g_api.topointer(L, -1);
+        pop(L, 1);
+        if (cl && genv_tbl) {
+            const void* cl_env = *reinterpret_cast<void* const*>(cl + rbx_struct::cl_env);
+            if (cl_env == genv_tbl) {
+                found = true;
+            }
+        }
+    }
+
+    g_api.pushboolean(L, found ? 1 : 0);
     return 1;
 }
 
 int c_newcclosure_trampoline(lua_State* L) {
     const int nargs = g_api.gettop(L);
-    // Upvalue 1 is LUA_GLOBALSINDEX - 1? In Luau, upvalue 1 is pseudo-index -10003.
     constexpr int LUA_UPVALUE1 = -10003;
     g_api.pushvalue(L, LUA_UPVALUE1);
     g_api.insert(L, 1);
@@ -351,31 +485,94 @@ int l_newcclosure(lua_State* L) {
     return 1;
 }
 
+void* clone_closure_to_stack(lua_State* L, int idx, const char* c_name) {
+    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, idx));
+    if (!cl) {
+        g_api.pushnil(L);
+        return nullptr;
+    }
+    if (cl[rbx_struct::cl_isC] != 0) {
+        auto* fn = *reinterpret_cast<lua_CFunction const*>(cl + rbx_struct::cl_c_f);
+        auto cont = *reinterpret_cast<lua_Continuation const*>(cl + rbx_struct::cl_c_cont);
+        const uint8_t nup = cl[rbx_struct::cl_nupvalues];
+        for (int i = 1; i <= nup; ++i) {
+            if (!g_api.getupvalue(L, idx, i)) {
+                g_api.pushnil(L);
+            }
+        }
+        g_api.pushcclosurek(L, fn, c_name, nup, cont);
+        return const_cast<void*>(g_api.topointer(L, -1));
+    }
+
+    const uint8_t nup = cl[rbx_struct::cl_nupvalues];
+    void* env = *reinterpret_cast<void* const*>(cl + rbx_struct::cl_env);
+    void* proto = *reinterpret_cast<void* const*>(cl + rbx_struct::cl_l_p);
+    auto* copy = reinterpret_cast<uint8_t*>(g_api.newlclosure(L, nup, env, proto));
+    copy[rbx_struct::cl_stacksize] = cl[rbx_struct::cl_stacksize];
+    for (uint8_t i = 0; i < nup; ++i) {
+        std::memcpy(copy + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size,
+                    cl + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size,
+                    rbx_struct::tvalue_size);
+    }
+    push_gc_closure(L, copy);
+    return copy;
+}
+
 int l_clonefunction(lua_State* L) {
     if (g_api.type(L, 1) != LUA_TFUNCTION) {
         g_api.pushnil(L);
         return 1;
     }
-    if (g_api.iscfunction(L, 1)) {
-        auto* fn = g_api.tocfunction(L, 1);
-        if (!fn) {
-            g_api.pushvalue(L, 1);
-            return 1;
+    clone_closure_to_stack(L, 1, "cloned");
+    // Preserve executor closure status if original was an executor closure
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegClosures);
+    if (g_api.type(L, -1) == LUA_TTABLE) {
+        g_api.pushvalue(L, 1);
+        g_api.rawget(L, -2);
+        const bool was_exec = (g_api.type(L, -1) == LUA_TBOOLEAN && g_api.toboolean(L, -1) != 0);
+        pop(L, 2);
+        if (was_exec) {
+            mark_executor_closure(L, -1);
         }
-        const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
-        const uint8_t nup = cl[4];
-        for (int i = 1; i <= nup; ++i) {
-            g_api.getupvalue(L, 1, i);
+    } else {
+        pop(L, 1);
+    }
+    return 1;
+}
+
+int hook_c_trampoline(lua_State* L) {
+    const int nargs = g_api.gettop(L);
+    const uintptr_t ci = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_ci);
+    const uintptr_t func_tv = ci ? *reinterpret_cast<const uintptr_t*>(ci + rbx_struct::ci_func) : 0;
+    void* cur_cl = func_tv ? *reinterpret_cast<void* const*>(func_tv) : nullptr;
+
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
+    if (g_api.type(L, -1) == LUA_TTABLE && cur_cl) {
+        g_api.pushlightuserdata(L, cur_cl);
+        g_api.rawget(L, -2);
+        g_api.remove(L, -2);
+        if (g_api.type(L, -1) == LUA_TFUNCTION) {
+            g_api.insert(L, 1);
+            g_api.call(L, nargs, LUA_MULTRET);
+            return g_api.gettop(L);
         }
-        const auto cont = *reinterpret_cast<const lua_Continuation*>(cl + 0x20);
-        g_api.pushcclosurek(L, fn, "cloned", nup, cont);
-        mark_executor_closure(L, -1);
+    }
+    g_api.settop(L, nargs);
+    return 0;
+}
+
+int l_get_hook(lua_State* L) {
+    void* target_key = const_cast<void*>(g_api.topointer(L, 1));
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
+    if (g_api.type(L, -1) == LUA_TTABLE && target_key) {
+        g_api.pushlightuserdata(L, target_key);
+        g_api.rawget(L, -2);
+        g_api.remove(L, -2);
         return 1;
     }
-    // For L-closures, wrap in a fresh L-closure via compile_luau or trampoline
-    g_api.pushvalue(L, 1);
-    g_api.pushcclosurek(L, c_newcclosure_trampoline, "clonefunction", 1, nullptr);
-    mark_executor_closure(L, -1);
+    pop(L, 1);
+    g_api.pushnil(L);
     return 1;
 }
 
@@ -391,48 +588,88 @@ int l_hookfunction(lua_State* L) {
         return 1;
     }
 
-    const uint8_t old_is_c = old_cl[3];
-    const uint8_t new_is_c = new_cl[3];
-
-    // Clone original function onto stack first so caller gets working unhooked ref
-    if (old_is_c) {
-        auto* fn = *reinterpret_cast<lua_CFunction const*>(old_cl + 0x28);
-        auto cont = *reinterpret_cast<lua_Continuation const*>(old_cl + 0x20);
-        const uint8_t nup = old_cl[4];
-        for (int i = 1; i <= nup; ++i) {
-            g_api.getupvalue(L, 1, i);
+    // If old_cl was previously redirected via hook registry, clone that previous target; otherwise clone old_cl directly.
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
+    bool had_prev = false;
+    if (g_api.type(L, -1) == LUA_TTABLE) {
+        g_api.pushlightuserdata(L, old_cl);
+        g_api.rawget(L, -2);
+        if (g_api.type(L, -1) == LUA_TFUNCTION) {
+            had_prev = true;
+            g_api.remove(L, -2);
+        } else {
+            pop(L, 2);
         }
-        g_api.pushcclosurek(L, fn, "orig", nup, cont);
     } else {
-        // Save L-closure's original Proto* into a fresh L-closure stub
-        std::string bc;
-        compile_luau("return function() end", bc);
-        // Load inner closure by compiling "return nil"
-        std::string bc2;
-        compile_luau("return nil", bc2);
-        g_api.luau_load(L, "@orig", bc2.data(), bc2.size(), 0);
-        auto* orig_copy = const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(g_api.topointer(L, -1)));
-        if (orig_copy) {
-            orig_copy[5] = old_cl[5]; // stacksize
-            *reinterpret_cast<uintptr_t*>(orig_copy + 0x10) = *reinterpret_cast<const uintptr_t*>(old_cl + 0x10); // env
-            *reinterpret_cast<uintptr_t*>(orig_copy + 0x18) = *reinterpret_cast<const uintptr_t*>(old_cl + 0x18); // l.p
-        }
+        pop(L, 1);
+    }
+    if (!had_prev) {
+        clone_closure_to_stack(L, 1, "orig");
     }
 
-    if (old_is_c && new_is_c && new_cl[4] <= old_cl[4]) {
-        *reinterpret_cast<uintptr_t*>(old_cl + 0x20) = *reinterpret_cast<const uintptr_t*>(new_cl + 0x20); // cont
-        *reinterpret_cast<uintptr_t*>(old_cl + 0x28) = *reinterpret_cast<const uintptr_t*>(new_cl + 0x28); // f
-        for (int i = 1; i <= new_cl[4]; ++i) {
-            g_api.getupvalue(L, 2, i);
+    const uint8_t old_is_c = old_cl[rbx_struct::cl_isC];
+    const uint8_t new_is_c = new_cl[rbx_struct::cl_isC];
+    const uint8_t old_nup = old_cl[rbx_struct::cl_nupvalues];
+    const uint8_t new_nup = new_cl[rbx_struct::cl_nupvalues];
+
+    if (old_is_c && new_is_c && new_nup <= old_nup) {
+        old_cl[rbx_struct::cl_nupvalues] = new_nup;
+        *reinterpret_cast<uintptr_t*>(old_cl + rbx_struct::cl_c_cont) =
+            *reinterpret_cast<const uintptr_t*>(new_cl + rbx_struct::cl_c_cont);
+        *reinterpret_cast<uintptr_t*>(old_cl + rbx_struct::cl_c_f) =
+            *reinterpret_cast<const uintptr_t*>(new_cl + rbx_struct::cl_c_f);
+        for (int i = 1; i <= new_nup; ++i) {
+            if (!g_api.getupvalue(L, 2, i)) g_api.pushnil(L);
             g_api.setupvalue(L, 1, i);
         }
-    } else if (!old_is_c && !new_is_c && new_cl[4] <= old_cl[4]) {
-        old_cl[5] = new_cl[5]; // stacksize
-        *reinterpret_cast<uintptr_t*>(old_cl + 0x10) = *reinterpret_cast<const uintptr_t*>(new_cl + 0x10); // env
-        *reinterpret_cast<uintptr_t*>(old_cl + 0x18) = *reinterpret_cast<const uintptr_t*>(new_cl + 0x18); // l.p
-        for (int i = 1; i <= new_cl[4]; ++i) {
-            g_api.getupvalue(L, 2, i);
-            g_api.setupvalue(L, 1, i);
+    } else if (!old_is_c && !new_is_c && new_nup <= old_nup) {
+        void* new_env = *reinterpret_cast<void* const*>(new_cl + rbx_struct::cl_env);
+        void* new_proto = *reinterpret_cast<void* const*>(new_cl + rbx_struct::cl_l_p);
+        old_cl[rbx_struct::cl_stacksize] = new_cl[rbx_struct::cl_stacksize];
+        old_cl[rbx_struct::cl_nupvalues] = new_nup;
+        *reinterpret_cast<void**>(old_cl + rbx_struct::cl_env) = new_env;
+        *reinterpret_cast<void**>(old_cl + rbx_struct::cl_l_p) = new_proto;
+        gc_barrier(L, old_cl, new_env);
+        gc_barrier(L, old_cl, new_proto);
+        for (uint8_t i = 0; i < new_nup; ++i) {
+            std::memcpy(old_cl + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size,
+                        new_cl + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size,
+                        rbx_struct::tvalue_size);
+        }
+    } else {
+        // Fallback trampoline via registry hook table when upvalues exceed old capacity or C/Lua kinds differ
+        g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
+        if (g_api.type(L, -1) == LUA_TTABLE) {
+            g_api.pushlightuserdata(L, old_cl);
+            g_api.pushvalue(L, 2);
+            g_api.rawset(L, -3);
+        }
+        pop(L, 1);
+
+        if (old_is_c) {
+            old_cl[rbx_struct::cl_nupvalues] = 0;
+            *reinterpret_cast<uintptr_t*>(old_cl + rbx_struct::cl_c_cont) = 0;
+            *reinterpret_cast<lua_CFunction*>(old_cl + rbx_struct::cl_c_f) = hook_c_trampoline;
+        } else {
+            std::string bc;
+            if (compile_luau(kHookThunkLua, bc) &&
+                load_luau_bytecode(g_api.base, L, "@alterror_hook_thunk", bc.data(), bc.size()) == 0) {
+                apply_executor_env(g_api.base, L);
+                if (g_api.pcall(L, 0, 1, 0) == 0 && g_api.type(L, -1) == LUA_TFUNCTION) {
+                    const auto* thunk = reinterpret_cast<const uint8_t*>(g_api.topointer(L, -1));
+                    if (thunk && thunk[rbx_struct::cl_isC] == 0) {
+                        void* genv_tbl = *reinterpret_cast<void* const*>(thunk + rbx_struct::cl_env);
+                        void* thunk_proto = *reinterpret_cast<void* const*>(thunk + rbx_struct::cl_l_p);
+                        old_cl[rbx_struct::cl_stacksize] = thunk[rbx_struct::cl_stacksize];
+                        old_cl[rbx_struct::cl_nupvalues] = 0;
+                        *reinterpret_cast<void**>(old_cl + rbx_struct::cl_env) = genv_tbl;
+                        *reinterpret_cast<void**>(old_cl + rbx_struct::cl_l_p) = thunk_proto;
+                        gc_barrier(L, old_cl, genv_tbl);
+                        gc_barrier(L, old_cl, thunk_proto);
+                    }
+                }
+                pop(L, 1);
+            }
         }
     }
     return 1;
@@ -463,6 +700,15 @@ int l_setreadonly(lua_State* L) {
     return 0;
 }
 
+int l_isreadonly(lua_State* L) {
+    if (g_api.type(L, 1) == LUA_TTABLE && g_api.getreadonly) {
+        g_api.pushboolean(L, g_api.getreadonly(L, 1) ? 1 : 0);
+        return 1;
+    }
+    g_api.pushboolean(L, 0);
+    return 1;
+}
+
 int l_getnamecallmethod(lua_State* L) {
     const char* name = g_api.namecallatom(L, nullptr);
     if (name) {
@@ -474,7 +720,7 @@ int l_getnamecallmethod(lua_State* L) {
 }
 
 // ---------------------------------------------------------------------------
-// Debug Upvalues
+// Debug Library (upvalues, constants, protos, stack)
 // ---------------------------------------------------------------------------
 
 int l_debug_getupvalue(lua_State* L) {
@@ -504,6 +750,201 @@ int l_debug_getupvalues(lua_State* L) {
     return 1;
 }
 
+bool is_primitive_constant_tt(int32_t tt) {
+    return tt == LUA_TBOOLEAN || tt == LUA_TNUMBER || tt == LUA_TVECTOR || tt == LUA_TSTRING;
+}
+
+int l_debug_getconstant(lua_State* L) {
+    if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1)) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
+    const int idx = g_api.tointegerx(L, 2, nullptr);
+    const int32_t sizek = proto ? *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizek) : 0;
+    if (!proto || idx < 1 || idx > sizek) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    const uint8_t* k = *reinterpret_cast<const uint8_t* const*>(proto + rbx_struct::proto_k);
+    const uint8_t* tv = k + static_cast<size_t>(idx - 1) * rbx_struct::tvalue_size;
+    const int32_t tt = *reinterpret_cast<const int32_t*>(tv + rbx_struct::tvalue_tt_off);
+    if (is_primitive_constant_tt(tt)) {
+        push_raw_tvalue(L, tv);
+    } else {
+        g_api.pushnil(L);
+    }
+    return 1;
+}
+
+int l_debug_getconstants(lua_State* L) {
+    g_api.createtable(L, 0, 0);
+    if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1)) {
+        return 1;
+    }
+    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
+    if (!proto) return 1;
+    const int32_t sizek = *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizek);
+    const uint8_t* k = *reinterpret_cast<const uint8_t* const*>(proto + rbx_struct::proto_k);
+    if (!k || sizek <= 0) return 1;
+    for (int32_t i = 0; i < sizek; ++i) {
+        const uint8_t* tv = k + static_cast<size_t>(i) * rbx_struct::tvalue_size;
+        const int32_t tt = *reinterpret_cast<const int32_t*>(tv + rbx_struct::tvalue_tt_off);
+        if (is_primitive_constant_tt(tt)) {
+            push_raw_tvalue(L, tv);
+            g_api.rawseti(L, -2, i + 1);
+        }
+    }
+    return 1;
+}
+
+int l_debug_setconstant(lua_State* L) {
+    if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1)) return 0;
+    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    auto* proto = cl ? *reinterpret_cast<uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
+    const int idx = g_api.tointegerx(L, 2, nullptr);
+    const int32_t sizek = proto ? *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizek) : 0;
+    const uint8_t* src_tv = stack_tvalue_at(L, 3);
+    if (!proto || !src_tv || idx < 1 || idx > sizek) return 0;
+
+    uint8_t* k = *reinterpret_cast<uint8_t* const*>(proto + rbx_struct::proto_k);
+    if (!k) return 0;
+    uint8_t* dst = k + static_cast<size_t>(idx - 1) * rbx_struct::tvalue_size;
+    std::memcpy(dst, src_tv, rbx_struct::tvalue_size);
+    const int32_t tt = *reinterpret_cast<const int32_t*>(src_tv + rbx_struct::tvalue_tt_off);
+    if (tt >= LUA_TSTRING) {
+        gc_barrier(L, proto, *reinterpret_cast<void* const*>(src_tv));
+    }
+    return 0;
+}
+
+int l_debug_getproto(lua_State* L) {
+    const bool active = (g_api.gettop(L) >= 3 && g_api.toboolean(L, 3) != 0);
+    if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1)) {
+        if (active) g_api.createtable(L, 0, 0);
+        else g_api.pushnil(L);
+        return 1;
+    }
+    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
+    const int idx = g_api.tointegerx(L, 2, nullptr);
+    const int32_t sizep = proto ? *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizep) : 0;
+    void* const* p_arr = proto ? *reinterpret_cast<void* const* const*>(proto + rbx_struct::proto_p) : nullptr;
+    if (!proto || !p_arr || idx < 1 || idx > sizep) {
+        if (active) g_api.createtable(L, 0, 0);
+        else g_api.pushnil(L);
+        return 1;
+    }
+    void* sub = p_arr[idx - 1];
+    const uint8_t nups = *reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(sub) + rbx_struct::proto_nups);
+    void* env = *reinterpret_cast<void* const*>(cl + rbx_struct::cl_env);
+    void* sub_cl = g_api.newlclosure(L, nups, env, sub);
+    if (active) {
+        g_api.createtable(L, 1, 0);
+        push_gc_closure(L, sub_cl);
+        g_api.rawseti(L, -2, 1);
+    } else {
+        push_gc_closure(L, sub_cl);
+    }
+    return 1;
+}
+
+int l_debug_getprotos(lua_State* L) {
+    g_api.createtable(L, 0, 0);
+    if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1)) {
+        return 1;
+    }
+    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
+    if (!proto) return 1;
+    const int32_t sizep = *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizep);
+    void* const* p_arr = *reinterpret_cast<void* const* const*>(proto + rbx_struct::proto_p);
+    if (!p_arr || sizep <= 0) return 1;
+    void* env = *reinterpret_cast<void* const*>(cl + rbx_struct::cl_env);
+    for (int32_t i = 0; i < sizep; ++i) {
+        void* sub = p_arr[i];
+        const uint8_t nups = *reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(sub) + rbx_struct::proto_nups);
+        void* sub_cl = g_api.newlclosure(L, nups, env, sub);
+        push_gc_closure(L, sub_cl);
+        g_api.rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
+
+uintptr_t find_ci_at_level(lua_State* L, int level) {
+    if (level < 0) return 0;
+    const uintptr_t ci = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_ci);
+    const uintptr_t base_ci = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_base_ci);
+    const uintptr_t target = ci - static_cast<uintptr_t>(level) * rbx_struct::ci_size;
+    if (!ci || !base_ci || target <= base_ci || target > ci) return 0;
+    return target;
+}
+
+int l_debug_getstack(lua_State* L) {
+    const int level = g_api.tointegerx(L, 1, nullptr);
+    const uintptr_t target_ci = find_ci_at_level(L, level);
+    if (!target_ci) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    const uintptr_t ci = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_ci);
+    const uint8_t* frame_base = *reinterpret_cast<const uint8_t* const*>(target_ci + rbx_struct::ci_base);
+    const uint8_t* frame_top = (target_ci == ci)
+        ? *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<uintptr_t>(L) + rbx_struct::state_top)
+        : *reinterpret_cast<const uint8_t* const*>(target_ci + rbx_struct::ci_top);
+    if (!frame_base || !frame_top || frame_top < frame_base) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    size_t count = static_cast<size_t>((frame_top - frame_base) / rbx_struct::tvalue_size);
+    if (count > 255) count = 255;
+
+    if (g_api.gettop(L) >= 2 && g_api.isnumber(L, 2)) {
+        const int idx = g_api.tointegerx(L, 2, nullptr);
+        if (idx < 1 || static_cast<size_t>(idx) > count) {
+            g_api.pushnil(L);
+            return 1;
+        }
+        push_raw_tvalue(L, frame_base + static_cast<size_t>(idx - 1) * rbx_struct::tvalue_size);
+        return 1;
+    }
+
+    g_api.createtable(L, static_cast<int>(count), 0);
+    for (size_t i = 0; i < count; ++i) {
+        push_raw_tvalue(L, frame_base + i * rbx_struct::tvalue_size);
+        g_api.rawseti(L, -2, static_cast<int>(i + 1));
+    }
+    return 1;
+}
+
+int l_debug_setstack(lua_State* L) {
+    const int level = g_api.tointegerx(L, 1, nullptr);
+    const int idx = g_api.tointegerx(L, 2, nullptr);
+    const uint8_t* src_tv = stack_tvalue_at(L, 3);
+    const uintptr_t target_ci = find_ci_at_level(L, level);
+    if (!target_ci || !src_tv || idx < 1) return 0;
+
+    const uintptr_t ci = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_ci);
+    uint8_t* frame_base = *reinterpret_cast<uint8_t* const*>(target_ci + rbx_struct::ci_base);
+    const uint8_t* frame_top = (target_ci == ci)
+        ? *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<uintptr_t>(L) + rbx_struct::state_top)
+        : *reinterpret_cast<const uint8_t* const*>(target_ci + rbx_struct::ci_top);
+    if (!frame_base || !frame_top || frame_top < frame_base) return 0;
+    size_t count = static_cast<size_t>((frame_top - frame_base) / rbx_struct::tvalue_size);
+    if (count > 255) count = 255;
+    if (static_cast<size_t>(idx) > count) return 0;
+
+    std::memcpy(frame_base + static_cast<size_t>(idx - 1) * rbx_struct::tvalue_size,
+                src_tv, rbx_struct::tvalue_size);
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Instances
 // ---------------------------------------------------------------------------
@@ -518,12 +959,18 @@ int l_cloneref(lua_State* L) {
         g_api.pushvalue(L, 1);
         return 1;
     }
-    const uint8_t tag = *(reinterpret_cast<const uint8_t*>(udata) - 0x10 + 3);
-    void* clone = g_api.newuserdatatagged(L, 16, tag);
-    std::memcpy(clone, udata, 16);
-    void* ctrl = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(udata) + 8);
-    if (ctrl) {
-        __atomic_fetch_add(reinterpret_cast<long*>(reinterpret_cast<uintptr_t>(ctrl) + 8), 1, __ATOMIC_RELAXED);
+    const uint8_t* udata_hdr = reinterpret_cast<const uint8_t*>(udata) - 0x10;
+    const uint8_t tag = udata_hdr[3];
+    const uint32_t len = *reinterpret_cast<const uint32_t*>(udata_hdr + 4);
+    const size_t copy_len = (len >= 8 && len <= 256) ? len : 16;
+
+    void* clone = g_api.newuserdatatagged(L, copy_len, tag);
+    std::memcpy(clone, udata, copy_len);
+    if (copy_len == 16) {
+        void* ctrl = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(udata) + 8);
+        if (ctrl) {
+            __atomic_fetch_add(reinterpret_cast<long*>(reinterpret_cast<uintptr_t>(ctrl) + 8), 1, __ATOMIC_RELAXED);
+        }
     }
     if (g_api.getmetatable(L, 1)) {
         g_api.setmetatable(L, -2);
@@ -845,6 +1292,9 @@ int l_delfolder(lua_State* L) {
 int l_listfiles(lua_State* L) {
     @autoreleasepool {
         std::string rel = (g_api.gettop(L) >= 1 && g_api.type(L, 1) == LUA_TSTRING) ? to_std_string(L, 1) : "";
+        while (!rel.empty() && (rel.back() == '/' || rel.back() == '\\')) {
+            rel.pop_back();
+        }
         NSString* p = resolve_workspace_path(rel);
         g_api.createtable(L, 0, 0);
         if (!p) return 1;
@@ -857,6 +1307,23 @@ int l_listfiles(lua_State* L) {
             push_std_string(L, entry);
             g_api.rawseti(L, -2, idx++);
         }
+        return 1;
+    }
+}
+
+int l_getcustomasset(lua_State* L) {
+    @autoreleasepool {
+        std::string rel = to_std_string(L, 1);
+        while (!rel.empty() && (rel.front() == '/' || rel.front() == '\\')) {
+            rel.erase(rel.begin());
+        }
+        NSString* p = resolve_workspace_path(rel);
+        if (!p || ![[NSFileManager defaultManager] fileExistsAtPath:p]) {
+            g_api.pushstring(L, "");
+            return 1;
+        }
+        std::string asset = "rbxasset://" + rel;
+        push_std_string(L, asset);
         return 1;
     }
 }
@@ -892,9 +1359,11 @@ int l_loadfile(lua_State* L) {
 }
 
 int l_dofile(lua_State* L) {
+    g_api.settop(L, 1);
     if (l_loadfile(L) == 2) {
         return 2;
     }
+    g_api.remove(L, 1);
     g_api.call(L, 0, LUA_MULTRET);
     return g_api.gettop(L);
 }
@@ -963,6 +1432,77 @@ std::string to_hex(const uint8_t* data, size_t len) {
     return out;
 }
 
+inline uint64_t rotl64(uint64_t x, unsigned n) noexcept {
+    return (x << n) | (x >> (64u - n));
+}
+
+void keccak_f1600(uint64_t st[25]) noexcept {
+    static constexpr uint64_t kRc[24] = {
+        0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
+        0x000000000000808bULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+        0x000000000000008aULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000aULL,
+        0x000000008000808bULL, 0x800000000000008bULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+        0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
+        0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL,
+    };
+    static constexpr unsigned kRot[25] = {
+         0,  1, 62, 28, 27,
+        36, 44,  6, 55, 20,
+         3, 10, 43, 25, 39,
+        41, 45, 15, 21,  8,
+        18,  2, 61, 56, 14,
+    };
+    static constexpr unsigned kPi[25] = {
+        0, 10, 20,  5, 15,
+        16,  1, 11, 21,  6,
+        7, 17,  2, 12, 22,
+        23,  8, 18,  3, 13,
+        14, 24,  9, 19,  4,
+    };
+    for (int r = 0; r < 24; ++r) {
+        uint64_t bc[5]{};
+        for (int i = 0; i < 5; ++i) bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
+        for (int i = 0; i < 5; ++i) {
+            const uint64_t t = bc[(i + 4) % 5] ^ rotl64(bc[(i + 1) % 5], 1);
+            for (int j = 0; j < 25; j += 5) st[i + j] ^= t;
+        }
+        uint64_t b[25]{};
+        for (int i = 0; i < 25; ++i) b[kPi[i]] = rotl64(st[i], kRot[i]);
+        for (int j = 0; j < 25; j += 5) {
+            for (int i = 0; i < 5; ++i) {
+                st[j + i] = b[j + i] ^ ((~b[j + (i + 1) % 5]) & b[j + (i + 2) % 5]);
+            }
+        }
+        st[0] ^= kRc[r];
+    }
+}
+
+void compute_sha3(const uint8_t* data, size_t len, size_t out_bits, uint8_t* out) noexcept {
+    const size_t out_bytes = out_bits / 8;
+    const size_t rate = (1600 - 2 * out_bits) / 8;
+    uint64_t st[25]{};
+    uint8_t block[200]{};
+    std::memset(st, 0, sizeof(st));
+    size_t pos = 0;
+    while (pos + rate <= len) {
+        for (size_t i = 0; i < rate; ++i) {
+            reinterpret_cast<uint8_t*>(st)[i] ^= data[pos + i];
+        }
+        keccak_f1600(st);
+        pos += rate;
+    }
+    std::memset(block, 0, rate);
+    const size_t rem = len - pos;
+    if (rem > 0) std::memcpy(block, data + pos, rem);
+    block[rem] ^= 0x06;
+    block[rate - 1] ^= 0x80;
+    for (size_t i = 0; i < rate; ++i) {
+        reinterpret_cast<uint8_t*>(st)[i] ^= block[i];
+    }
+    keccak_f1600(st);
+    std::memcpy(out, st, out_bytes);
+}
+
 int l_crypt_hash(lua_State* L) {
     const std::string data = to_std_string(L, 1);
     std::string algo = (g_api.gettop(L) >= 2 && g_api.type(L, 2) == LUA_TSTRING)
@@ -984,6 +1524,18 @@ int l_crypt_hash(lua_State* L) {
     } else if (algo == "sha512") {
         CC_SHA512(data.data(), static_cast<CC_LONG>(data.size()), digest);
         out_len = CC_SHA512_DIGEST_LENGTH;
+    } else if (algo == "sha3-224" || algo == "sha3_224") {
+        compute_sha3(reinterpret_cast<const uint8_t*>(data.data()), data.size(), 224, digest);
+        out_len = 28;
+    } else if (algo == "sha3-256" || algo == "sha3_256") {
+        compute_sha3(reinterpret_cast<const uint8_t*>(data.data()), data.size(), 256, digest);
+        out_len = 32;
+    } else if (algo == "sha3-384" || algo == "sha3_384") {
+        compute_sha3(reinterpret_cast<const uint8_t*>(data.data()), data.size(), 384, digest);
+        out_len = 48;
+    } else if (algo == "sha3-512" || algo == "sha3_512") {
+        compute_sha3(reinterpret_cast<const uint8_t*>(data.data()), data.size(), 512, digest);
+        out_len = 64;
     } else {
         CC_SHA256(data.data(), static_cast<CC_LONG>(data.size()), digest);
         out_len = CC_SHA256_DIGEST_LENGTH;
@@ -1183,366 +1735,16 @@ int l_noop(lua_State*) {
     return 0;
 }
 
-// ---------------------------------------------------------------------------
-// Embedded Luau Init Script (hooks game:HttpGet, Drawing, WebSocket, etc.)
-// ---------------------------------------------------------------------------
-
-const char kInitLua[] = R"LUA(
-local genv = getgenv()
-local renv = getrenv()
-
--- isreadonly / make_writeable / make_readonly
-local function isreadonly_impl(t)
-    if type(t) ~= "table" then return false end
-    local ok = pcall(rawset, t, {}, nil)
-    return not ok
-end
-genv.isreadonly = isreadonly_impl
-genv.make_writeable = function(t) setreadonly(t, false) end
-genv.make_readonly = function(t) setreadonly(t, true) end
-
--- hookmetamethod
-genv.hookmetamethod = function(obj, method, hook)
-    local mt = getrawmetatable(obj)
-    assert(type(mt) == "table", "object has no metatable")
-    local was_ro = isreadonly_impl(mt)
-    setreadonly(mt, false)
-    local orig = mt[method]
-    local res = hookfunction(orig, hook)
-    if was_ro then setreadonly(mt, true) end
-    return res
-end
-
--- replaceclosure alias
-genv.replaceclosure = hookfunction
-genv.checkclosure = isexecutorclosure
-genv.isourclosure = isexecutorclosure
-
--- base64 / http aliases
-genv.base64_encode = crypt.base64encode
-genv.base64_decode = crypt.base64decode
-genv.base64 = {
-    encode = crypt.base64encode,
-    decode = crypt.base64decode,
-}
-genv.http_request = request
-genv.http = { request = request }
-genv.toclipboard = setclipboard
-genv.rconsoleinfo = rconsoleprint
-genv.rconsoleclear = function() end
-genv.rconsolename = function() end
-genv.rconsolecreate = function() end
-genv.rconsoledestroy = function() end
-genv.setfpscap = function() end
-genv.getfpscap = function() return 60 end
-
--- gethui
-genv.gethui = function()
-    local ok, cg = pcall(function() return game:GetService("CoreGui") end)
-    if ok and cg then return cg end
-    return game
-end
-
--- Instance helpers
-genv.fireproximityprompt = function(pp)
-    if typeof(pp) == "Instance" and pp:IsA("ProximityPrompt") then
-        pp:InputHoldBegin()
-        task.wait(pp.HoldDuration or 0)
-        pp:InputHoldEnd()
-    end
-end
-
-genv.fireclickdetector = function(cd, dist)
-    -- Stub for UNC presence
-end
-
-genv.firetouchinterest = function(p1, p2, toggle)
-    -- Stub for UNC presence
-end
-
-genv.getinstances = function()
-    local list = {}
-    for _, v in ipairs(game:GetDescendants()) do
-        table.insert(list, v)
-    end
-    return list
-end
-
-genv.getnilinstances = function()
-    return {}
-end
-
-genv.getscripts = function()
-    local list = {}
-    for _, v in ipairs(game:GetDescendants()) do
-        if v:IsA("LocalScript") or v:IsA("ModuleScript") then
-            table.insert(list, v)
-        end
-    end
-    return list
-end
-
-genv.getrunningscripts = genv.getscripts
-genv.getloadedmodules = function()
-    local list = {}
-    for _, v in ipairs(game:GetDescendants()) do
-        if v:IsA("ModuleScript") then
-            table.insert(list, v)
-        end
-    end
-    return list
-end
-
-genv.getsenv = function(scr)
-    return {}
-end
-
-genv.getgc = function(includeTables)
-    local out = {}
-    for _, v in pairs(renv) do
-        if type(v) == "function" or (includeTables and type(v) == "table") then
-            table.insert(out, v)
-        end
-    end
-    for _, v in pairs(genv) do
-        if type(v) == "function" or (includeTables and type(v) == "table") then
-            table.insert(out, v)
-        end
-    end
-    return out
-end
-
-genv.getconnections = function(sig)
-    return {}
-end
-
--- cache library
-genv.cache = {
-    invalidate = function(obj) end,
-    iscached = function(obj) return typeof(obj) == "Instance" end,
-    replace = function(obj, newObj) end,
-}
-
--- debug library extensions
-if type(debug) == "table" then
-    local dbg = {}
-    for k, v in pairs(debug) do dbg[k] = v end
-    dbg.getmetatable = getrawmetatable
-    dbg.setmetatable = setrawmetatable
-    dbg.getupvalue = __alterror_debug_getupvalue
-    dbg.setupvalue = __alterror_debug_setupvalue
-    dbg.getupvalues = __alterror_debug_getupvalues
-    dbg.getinfo = function(fn)
-        local s, l, n, f, a, v = debug.info(fn, "slnfa")
-        return {
-            source = s or "",
-            short_src = s or "",
-            currentline = l or 0,
-            name = n or "",
-            func = f,
-            numparams = a or 0,
-            is_vararg = v and 1 or 0,
-            nups = 0,
-            what = type(f) == "function" and (iscclosure(f) and "C" or "Lua") or "Lua",
+int l_isrbxactive(lua_State* L) {
+    __block BOOL active = YES;
+    @autoreleasepool {
+        if ([NSThread isMainThread]) {
+            active = ([UIApplication sharedApplication].applicationState == UIApplicationStateActive);
         }
-    end
-    dbg.getconstant = function() return nil end
-    dbg.getconstants = function() return {} end
-    dbg.setconstant = function() end
-    dbg.getproto = function() return nil end
-    dbg.getprotos = function() return {} end
-    dbg.getstack = function() return nil end
-    dbg.setstack = function() end
-    genv.debug = dbg
-end
-
--- Drawing library backed by CoreGui ScreenGui
-do
-    local drawing_objs = setmetatable({}, { __mode = "k" })
-    local drawing_gui = nil
-    local function get_drawing_gui()
-        if drawing_gui and drawing_gui.Parent then return drawing_gui end
-        local sg = Instance.new("ScreenGui")
-        sg.Name = "AlterrorDrawing"
-        sg.IgnoreGuiInset = true
-        sg.ResetOnSpawn = false
-        sg.DisplayOrder = 999999
-        sg.Parent = genv.gethui()
-        drawing_gui = sg
-        return sg
-    end
-
-    local function new_drawing(kind)
-        local gui = get_drawing_gui()
-        local props = {
-            Visible = false,
-            ZIndex = 1,
-            Transparency = 1,
-            Color = Color3.new(1, 1, 1),
-            Thickness = 1,
-            Filled = false,
-            Size = Vector2.new(0, 0),
-            Position = Vector2.new(0, 0),
-            From = Vector2.new(0, 0),
-            To = Vector2.new(0, 0),
-            Radius = 0,
-            NumSides = 32,
-            Text = "",
-            TextBounds = Vector2.new(0, 0),
-            Font = 0,
-            Center = false,
-            Outline = false,
-            OutlineColor = Color3.new(0, 0, 0),
-            Data = "",
-            Rounding = 0,
-            PointA = Vector2.new(0, 0),
-            PointB = Vector2.new(0, 0),
-            PointC = Vector2.new(0, 0),
-            PointD = Vector2.new(0, 0),
-        }
-
-        local inst
-        if kind == "Text" then
-            inst = Instance.new("TextLabel")
-            inst.BackgroundTransparency = 1
-            inst.TextColor3 = props.Color
-            inst.TextSize = 16
-        elseif kind == "Image" then
-            inst = Instance.new("ImageLabel")
-            inst.BackgroundTransparency = 1
-        else
-            inst = Instance.new("Frame")
-            inst.BorderSizePixel = 0
-            if kind == "Circle" then
-                local uc = Instance.new("UICorner")
-                uc.CornerRadius = UDim.new(1, 0)
-                uc.Parent = inst
-            end
-        end
-        inst.Visible = false
-        inst.Parent = gui
-
-        local obj = {}
-        local function sync()
-            if not inst or not inst.Parent then return end
-            inst.Visible = props.Visible
-            inst.ZIndex = props.ZIndex
-            if kind == "Square" then
-                inst.Position = UDim2.fromOffset(props.Position.X, props.Position.Y)
-                inst.Size = UDim2.fromOffset(props.Size.X, props.Size.Y)
-                inst.BackgroundColor3 = props.Color
-                inst.BackgroundTransparency = 1 - props.Transparency
-            elseif kind == "Circle" then
-                local d = props.Radius * 2
-                inst.Position = UDim2.fromOffset(props.Position.X - props.Radius, props.Position.Y - props.Radius)
-                inst.Size = UDim2.fromOffset(d, d)
-                inst.BackgroundColor3 = props.Color
-                inst.BackgroundTransparency = 1 - props.Transparency
-            elseif kind == "Text" then
-                inst.Position = UDim2.fromOffset(props.Position.X, props.Position.Y)
-                inst.Text = props.Text
-                inst.TextColor3 = props.Color
-                inst.TextTransparency = 1 - props.Transparency
-                inst.TextSize = props.Size == Vector2.new(0, 0) and 16 or (type(props.Size) == "number" and props.Size or 16)
-            elseif kind == "Line" then
-                local dx = props.To.X - props.From.X
-                local dy = props.To.Y - props.From.Y
-                local len = math.sqrt(dx * dx + dy * dy)
-                inst.AnchorPoint = Vector2.new(0.5, 0.5)
-                inst.Position = UDim2.fromOffset((props.From.X + props.To.X) / 2, (props.From.Y + props.To.Y) / 2)
-                inst.Size = UDim2.fromOffset(len, math.max(1, props.Thickness))
-                inst.Rotation = math.deg(math.atan2(dy, dx))
-                inst.BackgroundColor3 = props.Color
-                inst.BackgroundTransparency = 1 - props.Transparency
-            end
-        end
-
-        local mt = {
-            __index = function(_, k)
-                if k == "Remove" or k == "Destroy" then
-                    return function()
-                        drawing_objs[obj] = nil
-                        if inst then inst:Destroy(); inst = nil end
-                    end
-                end
-                return props[k]
-            end,
-            __newindex = function(_, k, v)
-                props[k] = v
-                sync()
-            end,
-        }
-        setmetatable(obj, mt)
-        drawing_objs[obj] = true
-        return obj
-    end
-
-    genv.Drawing = {
-        new = new_drawing,
-        Fonts = { UI = 0, System = 1, Plex = 2, Monospace = 3 },
     }
-    genv.cleardrawcache = function()
-        for obj in pairs(drawing_objs) do
-            pcall(function() obj:Remove() end)
-        end
-    end
-    genv.isrenderobj = function(o)
-        return drawing_objs[o] == true
-    end
-    genv.getrenderproperty = function(o, k)
-        return o[k]
-    end
-    genv.setrenderproperty = function(o, k, v)
-        o[k] = v
-    end
-end
-
--- WebSocket stub/wrapper
-genv.WebSocket = {
-    connect = function(url)
-        error("WebSocket not connected: " .. tostring(url))
-    end,
+    g_api.pushboolean(L, active ? 1 : 0);
+    return 1;
 }
-)LUA";
-
-const char kInitHttpHookLua[] = R"LUA(
-local mt = getrawmetatable(game)
-if type(mt) == "table" then
-    setreadonly(mt, false)
-    local orig_namecall = mt.__namecall
-    local orig_index = mt.__index
-
-    mt.__namecall = newcclosure(function(self, ...)
-        if self == game and checkcaller() then
-            local method = getnamecallmethod()
-            if method == "HttpGet" or method == "HttpGetAsync" then
-                return __alterror_httpget(...)
-            elseif method == "HttpPost" or method == "HttpPostAsync" then
-                return __alterror_httppost(...)
-            elseif method == "GetObjects" then
-                local id = ...
-                return { game:GetService("InsertService"):LoadLocalAsset(id) }
-            end
-        end
-        return orig_namecall(self, ...)
-    end)
-
-    mt.__index = newcclosure(function(self, key)
-        if self == game and checkcaller() then
-            if key == "HttpGet" or key == "HttpGetAsync" then
-                return function(_, ...) return __alterror_httpget(...) end
-            elseif key == "HttpPost" or key == "HttpPostAsync" then
-                return function(_, ...) return __alterror_httppost(...) end
-            elseif key == "GetObjects" then
-                return function(_, id) return { game:GetService("InsertService"):LoadLocalAsset(id) } end
-            end
-        end
-        return orig_index(self, key)
-    end)
-
-    setreadonly(mt, true)
-end
-)LUA";
 
 void run_lua_chunk(lua_State* L_vm, const char* name, const char* source) {
     std::string bc;
@@ -1609,13 +1811,16 @@ void install_executor_env(uintptr_t base, void* L_vm) {
 
     const int saved_top = g_api.gettop(L_vm);
 
-    // 1. Weak-keyed closure tracking table in registry
+    // 1. Weak-keyed closure tracking table & hook target map in registry
     g_api.createtable(L_vm, 0, 0);
     g_api.createtable(L_vm, 0, 1);
     g_api.pushstring(L_vm, "k");
     g_api.setfield(L_vm, -2, "__mode");
     g_api.setmetatable(L_vm, -2);
     g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegClosures);
+
+    g_api.createtable(L_vm, 0, 0);
+    g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegHooks);
 
     // 2. Save real Game VM globals as __alterror_renv
     g_api.pushvalue(L_vm, LUA_GLOBALSINDEX);
@@ -1635,6 +1840,9 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "identifyexecutor", l_identifyexecutor);
     register_fn(L_vm, -1, "getexecutorname", l_getexecutorname);
     register_fn(L_vm, -1, "checkcaller", l_checkcaller);
+    register_fn(L_vm, -1, "getthreadidentity", l_getthreadidentity);
+    register_fn(L_vm, -1, "setthreadidentity", l_setthreadidentity);
+    register_fn(L_vm, -1, "isrbxactive", l_isrbxactive);
 
     register_fn(L_vm, -1, "loadstring", l_loadstring);
     register_fn(L_vm, -1, "iscclosure", l_iscclosure);
@@ -1643,18 +1851,28 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "newcclosure", l_newcclosure);
     register_fn(L_vm, -1, "clonefunction", l_clonefunction);
     register_fn(L_vm, -1, "hookfunction", l_hookfunction);
+    register_fn(L_vm, -1, "__alterror_get_hook", l_get_hook);
 
     register_fn(L_vm, -1, "getrawmetatable", l_getrawmetatable);
     register_fn(L_vm, -1, "setrawmetatable", l_setrawmetatable);
     register_fn(L_vm, -1, "setreadonly", l_setreadonly);
+    register_fn(L_vm, -1, "isreadonly", l_isreadonly);
     register_fn(L_vm, -1, "getnamecallmethod", l_getnamecallmethod);
 
     register_fn(L_vm, -1, "__alterror_debug_getupvalue", l_debug_getupvalue);
     register_fn(L_vm, -1, "__alterror_debug_setupvalue", l_debug_setupvalue);
     register_fn(L_vm, -1, "__alterror_debug_getupvalues", l_debug_getupvalues);
+    register_fn(L_vm, -1, "__alterror_debug_getconstant", l_debug_getconstant);
+    register_fn(L_vm, -1, "__alterror_debug_getconstants", l_debug_getconstants);
+    register_fn(L_vm, -1, "__alterror_debug_setconstant", l_debug_setconstant);
+    register_fn(L_vm, -1, "__alterror_debug_getproto", l_debug_getproto);
+    register_fn(L_vm, -1, "__alterror_debug_getprotos", l_debug_getprotos);
+    register_fn(L_vm, -1, "__alterror_debug_getstack", l_debug_getstack);
+    register_fn(L_vm, -1, "__alterror_debug_setstack", l_debug_setstack);
 
     register_fn(L_vm, -1, "cloneref", l_cloneref);
     register_fn(L_vm, -1, "compareinstances", l_compareinstances);
+    register_fn(L_vm, -1, "getcustomasset", l_getcustomasset);
 
     register_fn(L_vm, -1, "__alterror_httpget", l_httpget);
     register_fn(L_vm, -1, "__alterror_httppost", l_httppost);
@@ -1732,12 +1950,6 @@ bool bc_read_varint(const char* data, size_t size, size_t& pos, uint32_t& out) n
     return false;
 }
 
-struct TempBuffer {
-    lua_State* L = nullptr;
-    void** data = nullptr;
-    size_t count = 0;
-};
-
 } // namespace
 
 int load_luau_bytecode(uintptr_t base, void* L, const char* chunk, const char* data, size_t size) {
@@ -1812,9 +2024,19 @@ int load_luau_bytecode(uintptr_t base, void* L, const char* chunk, const char* d
         return 1;
     }
 
+    void* gt_tbl = *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(L) + rbx_struct::state_gt);
+    void* env_tbl = const_cast<void*>(g_api.topointer(L, LUA_GLOBALSINDEX));
+    if (!env_tbl) env_tbl = gt_tbl;
+    if (!gt_tbl) gt_tbl = env_tbl;
+
+    const uintptr_t global_state = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_global);
+
     std::vector<void*> protos_vec(proto_count, nullptr);
     TempBuffer strings_tb{L, strings_vec.data(), strings_vec.size()};
     TempBuffer protos_tb{L, protos_vec.data(), protos_vec.size()};
+    StringsAccessor strings_acc{L, &strings_tb, nullptr};
+    ProtosAccessor protos_acc{&protos_tb, nullptr, nullptr, {}};
 
     for (uint32_t p = 0; p < proto_count; ++p) {
         uint32_t proto_size = 0;
@@ -1828,13 +2050,22 @@ int load_luau_bytecode(uintptr_t base, void* L, const char* chunk, const char* d
         }
 
         void* proto = g_api.newproto(L);
-        *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(proto) + 8) = source_str;
-        *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(proto) + 0x98) = p;
+        const auto proto_addr = reinterpret_cast<uintptr_t>(proto);
+        *reinterpret_cast<void**>(proto_addr + rbx_struct::proto_source) = source_str;
+        *reinterpret_cast<uint32_t*>(proto_addr + rbx_struct::proto_id) = p;
+        if (global_state) {
+            auto* id_counter = reinterpret_cast<uint32_t*>(global_state + rbx_struct::global_bc_id_off);
+            const uint32_t bc_id2 = *id_counter;
+            if (bc_id2 != 0) {
+                *id_counter = bc_id2 + 1;
+            }
+            *reinterpret_cast<uint32_t*>(proto_addr + rbx_struct::proto_bc_id2) = bc_id2;
+        }
         protos_vec[p] = proto;
 
         g_api.read_proto(L, proto, version, types_version,
-                         &strings_tb, &protos_tb, userdata_remap, 0,
-                         data, size, &pos);
+                         userdata_remap, &strings_acc, &protos_acc,
+                         env_tbl, gt_tbl, data, &pos);
 
         if (version >= 12) {
             pos = proto_end;
@@ -1847,13 +2078,13 @@ int load_luau_bytecode(uintptr_t base, void* L, const char* chunk, const char* d
         return 1;
     }
 
-    void* env_tbl = const_cast<void*>(g_api.topointer(L, LUA_GLOBALSINDEX));
+    // Reserve a stack slot safely before allocating the closure, then populate it.
+    g_api.pushnil(L);
     void* cl = g_api.newlclosure(L, 0, env_tbl, protos_vec[main_id]);
-
-    uint8_t* top = *reinterpret_cast<uint8_t**>(reinterpret_cast<uintptr_t>(L) + 0x18);
-    *reinterpret_cast<void**>(top) = cl;
-    *reinterpret_cast<int32_t*>(top + 12) = LUA_TFUNCTION;
-    *reinterpret_cast<uint8_t**>(reinterpret_cast<uintptr_t>(L) + 0x18) = top + 16;
+    uint8_t* slot = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<uintptr_t>(L) + rbx_struct::state_top)
+                    - rbx_struct::tvalue_size;
+    *reinterpret_cast<void**>(slot) = cl;
+    *reinterpret_cast<int32_t*>(slot + rbx_struct::tvalue_tt_off) = LUA_TFUNCTION;
     return 0;
 }
 

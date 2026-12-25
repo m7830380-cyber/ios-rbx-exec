@@ -91,7 +91,8 @@ namespace luau {
     inline constexpr uintptr_t lua_objlen      = 0x18b0a00;
     inline constexpr uintptr_t lua_tocfunction = 0x18b0aac;
     inline constexpr uintptr_t lua_touserdata  = 0x18b0b28;
-    inline constexpr uintptr_t lua_topointer   = 0x18b0c38;
+    inline constexpr uintptr_t lua_userdatatag = 0x18b0c38;
+    inline constexpr uintptr_t lua_topointer   = 0x18b0da8;
     inline constexpr uintptr_t lua_pushnil     = 0x18b0e34;
     inline constexpr uintptr_t lua_pushnumber  = 0x18b0e9c;
     inline constexpr uintptr_t lua_pushinteger = 0x18b0f1c;
@@ -107,11 +108,11 @@ namespace luau {
     inline constexpr uintptr_t lua_rawget      = 0x18b1878;
     inline constexpr uintptr_t lua_rawgeti     = 0x18b1924;
     inline constexpr uintptr_t lua_createtable = 0x18b1b1c;
-    inline constexpr uintptr_t lua_getmetatable= 0x18b1be4;
-    inline constexpr uintptr_t lua_getfenv     = 0x18b1c60;
-    inline constexpr uintptr_t lua_setreadonly = 0x18b1cbc;
-    inline constexpr uintptr_t lua_getupvalue  = 0x18b1d30;
-    inline constexpr uintptr_t lua_setupvalue  = 0x18b1e74;
+    inline constexpr uintptr_t lua_setreadonly = 0x18b1be4;
+    inline constexpr uintptr_t lua_getreadonly = 0x18b1c60;
+    inline constexpr uintptr_t lua_setsafeenv  = 0x18b1cbc;
+    inline constexpr uintptr_t lua_getmetatable= 0x18b1d30;
+    inline constexpr uintptr_t lua_getfenv     = 0x18b1e74;
     inline constexpr uintptr_t lua_settable    = 0x18b1f84;
     inline constexpr uintptr_t lua_setfield    = 0x18b2010;
     inline constexpr uintptr_t lua_rawsetfield = 0x18b20d8;
@@ -126,9 +127,13 @@ namespace luau {
     inline constexpr uintptr_t lua_next        = 0x18b2ed4;
     inline constexpr uintptr_t lua_concat      = 0x18b315c;
     inline constexpr uintptr_t lua_newudatatag = 0x18b3270;
+    inline constexpr uintptr_t lua_getupvalue  = 0x18b34d4;
+    inline constexpr uintptr_t lua_setupvalue  = 0x18b367c;
+    inline constexpr uintptr_t luaD_growstack  = 0x18be8cc;
     inline constexpr uintptr_t lua_resume      = 0x18bf16c;
     inline constexpr uintptr_t luaF_newproto   = 0x18bfa9c;
     inline constexpr uintptr_t luaF_newLclosure= 0x18bfe38;
+    inline constexpr uintptr_t luaC_barrierf   = 0x18c1440;
     inline constexpr uintptr_t luaS_newlstr    = 0x18c999c;
     inline constexpr uintptr_t read_proto      = 0x18d3788;
 

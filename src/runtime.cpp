@@ -1,5 +1,6 @@
 #include "runtime.hpp"
 #include "compiler.hpp"
+#include "env.hpp"
 #include "offsets.hpp"
 #include "ui.hpp"
 
@@ -203,6 +204,7 @@ void execute_on_vm(uintptr_t base, lua_State* L_vm, const PendingScript& job) {
         return;
     }
 
+    apply_executor_env(base, T);
     p_task_defer(T);
     p_settop(L_vm, saved_top);
 }
@@ -266,6 +268,8 @@ int hooked_whsj_step(void* job, void* stats) {
         rbx_log(1, "[Alterror] Hooked active ScriptContext Game VM");
         load_autoexec_scripts();
     }
+
+    install_executor_env(base, L_vm);
 
     std::deque<PendingScript> batch;
     {

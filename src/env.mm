@@ -97,6 +97,7 @@ namespace rbx_struct {
     constexpr size_t cl_c_f           = 0x28;
 
     constexpr size_t proto_source     = 0x08;
+    constexpr size_t proto_userdata   = 0x28;
     constexpr size_t proto_nups       = 0x06;
     constexpr size_t proto_k          = 0x60;
     constexpr size_t proto_p          = 0x90;
@@ -2008,10 +2009,35 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     g_api.settop(L_vm, saved_top);
 }
 
+alignas(8) constexpr uint64_t kExecutorProtoCaps = 0xffffffffffffffffULL;
+
+void set_proto_caps_recursive(void* proto) noexcept {
+    if (!proto) return;
+    const auto addr = reinterpret_cast<uintptr_t>(proto);
+    auto** ud = reinterpret_cast<const uint64_t**>(addr + rbx_struct::proto_userdata);
+    if (*ud == &kExecutorProtoCaps) return;
+    *ud = &kExecutorProtoCaps;
+    void* const* children = *reinterpret_cast<void* const* const*>(addr + rbx_struct::proto_p);
+    const int32_t sizep = *reinterpret_cast<const int32_t*>(addr + rbx_struct::proto_sizep);
+    if (!children || sizep <= 0 || sizep > 65536) return;
+    for (int32_t i = 0; i < sizep; ++i) {
+        set_proto_caps_recursive(children[i]);
+    }
+}
+
 void apply_executor_env(uintptr_t base, void* L_thread) {
     if (!base || !L_thread) return;
     init_api(base);
     if (g_api.type(L_thread, -1) != LUA_TFUNCTION) return;
+
+    if (!g_api.iscfunction(L_thread, -1)) {
+        const void* cl = g_api.topointer(L_thread, -1);
+        if (cl) {
+            void* root = *reinterpret_cast<void* const*>(
+                reinterpret_cast<uintptr_t>(cl) + rbx_struct::cl_l_p);
+            set_proto_caps_recursive(root);
+        }
+    }
 
     mark_executor_closure(L_thread, -1);
     g_api.rawgetfield(L_thread, LUA_REGISTRYINDEX, kRegGenv);

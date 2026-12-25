@@ -5,6 +5,7 @@
 
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonHMAC.h>
 #include <Foundation/Foundation.h>
 #include <UIKit/UIKit.h>
 
@@ -47,6 +48,7 @@ constexpr const char* kRegGenv     = "__alterror_genv";
 constexpr const char* kRegRenv     = "__alterror_renv";
 constexpr const char* kRegClosures = "__alterror_closures";
 constexpr const char* kRegHooks    = "__alterror_hooks";
+constexpr const char* kRegOrigHooks= "__alterror_orig_hooks";
 
 struct TempBuffer {
     lua_State* L = nullptr;
@@ -69,6 +71,7 @@ struct ProtosAccessor {
 
 // Verified offsets inside RobloxLib 2.750.2040 Luau structs
 namespace rbx_struct {
+    constexpr size_t state_namecall   = 0x08;
     constexpr size_t state_global     = 0x18;
     constexpr size_t state_base       = 0x20;
     constexpr size_t state_stack_last = 0x28;
@@ -154,6 +157,7 @@ struct Api {
     void        (*getfenv)(lua_State*, int) = nullptr;
     void        (*setreadonly)(lua_State*, int, int) = nullptr;
     int         (*getreadonly)(lua_State*, int) = nullptr;
+    void        (*setsafeenv)(lua_State*, int, int) = nullptr;
     const char* (*getupvalue)(lua_State*, int, int) = nullptr;
     const char* (*setupvalue)(lua_State*, int, int) = nullptr;
     void        (*settable)(lua_State*, int) = nullptr;
@@ -164,6 +168,10 @@ struct Api {
     int         (*setmetatable)(lua_State*, int) = nullptr;
     int         (*setfenv)(lua_State*, int) = nullptr;
     void        (*call)(lua_State*, int, int) = nullptr;
+    int         (*callyieldable)(lua_State*, int, int) = nullptr;
+    void        (*error)(lua_State*) = nullptr;
+    int         (*userdatatag)(lua_State*, int) = nullptr;
+    void        (*visitgco)(lua_State*, void*, bool (*)(void*, void*, void*)) = nullptr;
     void        (*luaD_call)(lua_State*, void*, int) = nullptr;
     int         (*luaD_pcall)(lua_State*, void (*)(lua_State*, void*), void*, ptrdiff_t, ptrdiff_t) = nullptr;
     int         (*next)(lua_State*, int) = nullptr;
@@ -229,6 +237,7 @@ void init_api(uintptr_t base) {
     g_api.getfenv           = resolve<decltype(g_api.getfenv)>(base, rbx::offsets::luau::lua_getfenv);
     g_api.setreadonly       = resolve<decltype(g_api.setreadonly)>(base, rbx::offsets::luau::lua_setreadonly);
     g_api.getreadonly       = resolve<decltype(g_api.getreadonly)>(base, rbx::offsets::luau::lua_getreadonly);
+    g_api.setsafeenv        = resolve<decltype(g_api.setsafeenv)>(base, rbx::offsets::luau::lua_setsafeenv);
     g_api.getupvalue        = resolve<decltype(g_api.getupvalue)>(base, rbx::offsets::luau::lua_getupvalue);
     g_api.setupvalue        = resolve<decltype(g_api.setupvalue)>(base, rbx::offsets::luau::lua_setupvalue);
     g_api.settable          = resolve<decltype(g_api.settable)>(base, rbx::offsets::luau::lua_settable);
@@ -239,6 +248,10 @@ void init_api(uintptr_t base) {
     g_api.setmetatable      = resolve<decltype(g_api.setmetatable)>(base, rbx::offsets::luau::lua_setmetatable);
     g_api.setfenv           = resolve<decltype(g_api.setfenv)>(base, rbx::offsets::luau::lua_setfenv);
     g_api.call              = resolve<decltype(g_api.call)>(base, rbx::offsets::luau::lua_call);
+    g_api.callyieldable     = resolve<decltype(g_api.callyieldable)>(base, rbx::offsets::luau::lua_callyieldable);
+    g_api.error             = resolve<decltype(g_api.error)>(base, rbx::offsets::luau::lua_error);
+    g_api.userdatatag       = resolve<decltype(g_api.userdatatag)>(base, rbx::offsets::luau::lua_userdatatag);
+    g_api.visitgco          = resolve<decltype(g_api.visitgco)>(base, rbx::offsets::luau::luaM_visitgco);
     g_api.luaD_call         = resolve<decltype(g_api.luaD_call)>(base, rbx::offsets::luau::luaD_call);
     g_api.luaD_pcall        = resolve<decltype(g_api.luaD_pcall)>(base, rbx::offsets::luau::luaD_pcall);
     g_api.next              = resolve<decltype(g_api.next)>(base, rbx::offsets::luau::lua_next);
@@ -506,11 +519,20 @@ int l_isexecutorclosure(lua_State* L) {
     return 1;
 }
 
+int c_newcclosure_cont(lua_State* L, int /*status*/) {
+    return g_api.gettop(L);
+}
+
 int c_newcclosure_trampoline(lua_State* L) {
     const int nargs = g_api.gettop(L);
     constexpr int LUA_UPVALUE1 = -10003;
     g_api.pushvalue(L, LUA_UPVALUE1);
     g_api.insert(L, 1);
+    if (g_api.callyieldable) {
+        const int rc = g_api.callyieldable(L, nargs, LUA_MULTRET);
+        if (rc < 0) return -1;
+        return g_api.gettop(L);
+    }
     g_api.call(L, nargs, LUA_MULTRET);
     return g_api.gettop(L);
 }
@@ -525,7 +547,44 @@ int l_newcclosure(lua_State* L) {
         return 1;
     }
     g_api.pushvalue(L, 1);
-    g_api.pushcclosurek(L, c_newcclosure_trampoline, "newcclosure", 1, nullptr);
+    g_api.pushcclosurek(L, c_newcclosure_trampoline, "newcclosure", 1, c_newcclosure_cont);
+    mark_executor_closure(L, -1);
+    return 1;
+}
+
+int l_isnewcclosure(lua_State* L) {
+    if (g_api.type(L, 1) != LUA_TFUNCTION || !g_api.iscfunction(L, 1)) {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
+    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    const auto* fn = cl ? *reinterpret_cast<lua_CFunction const*>(cl + rbx_struct::cl_c_f) : nullptr;
+    g_api.pushboolean(L, (fn == c_newcclosure_trampoline) ? 1 : 0);
+    return 1;
+}
+
+int l_newlclosure(lua_State* L) {
+    if (g_api.type(L, 1) != LUA_TFUNCTION) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    if (!g_api.iscfunction(L, 1)) {
+        g_api.pushvalue(L, 1);
+        return 1;
+    }
+    std::string bc;
+    if (!compile_luau("local f = ...\nreturn function(...) return f(...) end", bc) ||
+        load_luau_bytecode(g_api.base, L, "@newlclosure", bc.data(), bc.size()) != 0) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    apply_executor_env(g_api.base, L);
+    g_api.pushvalue(L, 1);
+    if (safe_pcall(L, 1, 1, 0) != 0 || g_api.type(L, -1) != LUA_TFUNCTION) {
+        pop(L, 1);
+        g_api.pushnil(L);
+        return 1;
+    }
     mark_executor_closure(L, -1);
     return 1;
 }
@@ -585,6 +644,10 @@ int l_clonefunction(lua_State* L) {
     return 1;
 }
 
+int hook_c_cont(lua_State* L, int /*status*/) {
+    return g_api.gettop(L);
+}
+
 int hook_c_trampoline(lua_State* L) {
     const int nargs = g_api.gettop(L);
     const uintptr_t ci = *reinterpret_cast<const uintptr_t*>(
@@ -599,6 +662,11 @@ int hook_c_trampoline(lua_State* L) {
         g_api.remove(L, -2);
         if (g_api.type(L, -1) == LUA_TFUNCTION) {
             g_api.insert(L, 1);
+            if (g_api.callyieldable) {
+                const int rc = g_api.callyieldable(L, nargs, LUA_MULTRET);
+                if (rc < 0) return -1;
+                return g_api.gettop(L);
+            }
             g_api.call(L, nargs, LUA_MULTRET);
             return g_api.gettop(L);
         }
@@ -667,6 +735,20 @@ int l_hookfunction(lua_State* L) {
     }
     if (!had_prev) {
         clone_closure_to_stack(L, 1, "orig");
+        // Save pristine original for restorefunction/isfunctionhooked on first hook
+        g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegOrigHooks);
+        if (g_api.type(L, -1) == LUA_TTABLE) {
+            g_api.pushlightuserdata(L, old_cl);
+            g_api.rawget(L, -2);
+            const bool already_saved = (g_api.type(L, -1) == LUA_TFUNCTION);
+            pop(L, 1);
+            if (!already_saved) {
+                g_api.pushlightuserdata(L, old_cl);
+                g_api.pushvalue(L, -3);
+                g_api.rawset(L, -3);
+            }
+        }
+        pop(L, 1);
     }
 
     const uint8_t old_is_c = old_cl[rbx_struct::cl_isC];
@@ -674,7 +756,18 @@ int l_hookfunction(lua_State* L) {
     const uint8_t old_nup = old_cl[rbx_struct::cl_nupvalues];
     const uint8_t new_nup = new_cl[rbx_struct::cl_nupvalues];
 
+    auto clear_hook_entry = [&]() {
+        g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
+        if (g_api.type(L, -1) == LUA_TTABLE) {
+            g_api.pushlightuserdata(L, old_cl);
+            g_api.pushnil(L);
+            g_api.rawset(L, -3);
+        }
+        pop(L, 1);
+    };
+
     if (old_is_c && new_is_c && new_nup <= old_nup) {
+        clear_hook_entry();
         *reinterpret_cast<uintptr_t*>(old_cl + rbx_struct::cl_c_cont) =
             *reinterpret_cast<const uintptr_t*>(new_cl + rbx_struct::cl_c_cont);
         *reinterpret_cast<uintptr_t*>(old_cl + rbx_struct::cl_c_f) =
@@ -688,6 +781,7 @@ int l_hookfunction(lua_State* L) {
             g_api.setupvalue(L, 1, i);
         }
     } else if (!old_is_c && !new_is_c && new_nup == old_nup) {
+        clear_hook_entry();
         void* new_env = *reinterpret_cast<void* const*>(new_cl + rbx_struct::cl_env);
         void* new_proto = *reinterpret_cast<void* const*>(new_cl + rbx_struct::cl_l_p);
         old_cl[rbx_struct::cl_stacksize] = new_cl[rbx_struct::cl_stacksize];
@@ -715,7 +809,7 @@ int l_hookfunction(lua_State* L) {
         pop(L, 1);
 
         if (old_is_c) {
-            *reinterpret_cast<uintptr_t*>(old_cl + rbx_struct::cl_c_cont) = 0;
+            *reinterpret_cast<lua_Continuation*>(old_cl + rbx_struct::cl_c_cont) = hook_c_cont;
             *reinterpret_cast<lua_CFunction*>(old_cl + rbx_struct::cl_c_f) = hook_c_trampoline;
             for (int i = 1; i <= old_nup; ++i) {
                 g_api.pushnil(L);
@@ -747,6 +841,55 @@ int l_hookfunction(lua_State* L) {
             }
         }
     }
+    return 1;
+}
+
+int l_restorefunction(lua_State* L) {
+    if (g_api.type(L, 1) != LUA_TFUNCTION) return 0;
+    void* target_ptr = const_cast<void*>(g_api.topointer(L, 1));
+    if (!target_ptr) return 0;
+
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegOrigHooks);
+    if (g_api.type(L, -1) != LUA_TTABLE) {
+        pop(L, 1);
+        return 0;
+    }
+    g_api.pushlightuserdata(L, target_ptr);
+    g_api.rawget(L, -2);
+    if (g_api.type(L, -1) != LUA_TFUNCTION) {
+        pop(L, 2);
+        return 0;
+    }
+    // Clear saved entry before calling l_hookfunction
+    g_api.pushlightuserdata(L, target_ptr);
+    g_api.pushnil(L);
+    g_api.rawset(L, -4);
+    g_api.remove(L, -2); // remove kRegOrigHooks, leaving orig_fn at top
+
+    g_api.settop(L, 2);
+    g_api.replace(L, 2);
+    g_api.settop(L, 2);
+    l_hookfunction(L);
+    pop(L, 1);
+    return 0;
+}
+
+int l_isfunctionhooked(lua_State* L) {
+    if (g_api.type(L, 1) != LUA_TFUNCTION) {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
+    const void* target_ptr = g_api.topointer(L, 1);
+    bool hooked = false;
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegOrigHooks);
+    if (g_api.type(L, -1) == LUA_TTABLE && target_ptr) {
+        g_api.pushlightuserdata(L, const_cast<void*>(target_ptr));
+        g_api.rawget(L, -2);
+        hooked = (g_api.type(L, -1) == LUA_TFUNCTION);
+        pop(L, 1);
+    }
+    pop(L, 1);
+    g_api.pushboolean(L, hooked ? 1 : 0);
     return 1;
 }
 
@@ -792,6 +935,32 @@ int l_getnamecallmethod(lua_State* L) {
         g_api.pushnil(L);
     }
     return 1;
+}
+
+int l_setnamecallmethod(lua_State* L) {
+    if (g_api.type(L, 1) == LUA_TSTRING) {
+        const uint8_t* tv = stack_tvalue_at(L, 1);
+        if (tv) {
+            void* ts = *reinterpret_cast<void* const*>(tv);
+            *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(L) + rbx_struct::state_namecall) = ts;
+            gc_barrier(L, L, ts);
+        }
+    }
+    return 0;
+}
+
+int l_makereadonly(lua_State* L) {
+    if (g_api.type(L, 1) == LUA_TTABLE) {
+        g_api.setreadonly(L, 1, 1);
+    }
+    return 0;
+}
+
+int l_makewritable(lua_State* L) {
+    if (g_api.type(L, 1) == LUA_TTABLE) {
+        g_api.setreadonly(L, 1, 0);
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -895,6 +1064,36 @@ int l_debug_setconstant(lua_State* L) {
     return 0;
 }
 
+struct GcVisitContext {
+    uint32_t tt_mask = 0;
+    std::vector<std::pair<void*, uint8_t>> items;
+};
+
+bool gc_visitor(void* ctx_ptr, void* /*page*/, void* gco) {
+    auto* ctx = static_cast<GcVisitContext*>(ctx_ptr);
+    const uint8_t tt = *reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(gco) + 1);
+    if (tt < 16 && (ctx->tt_mask & (1u << tt)) != 0) {
+        ctx->items.emplace_back(gco, tt);
+    }
+    return true;
+}
+
+void collect_gc_objects(lua_State* L, uint32_t tt_mask, std::vector<std::pair<void*, uint8_t>>& out) {
+    if (!g_api.visitgco) return;
+    GcVisitContext ctx;
+    ctx.tt_mask = tt_mask;
+    g_api.visitgco(L, &ctx, gc_visitor);
+    out = std::move(ctx.items);
+}
+
+inline void push_gc_object(lua_State* L, void* obj, int tt) {
+    g_api.pushnil(L);
+    uint8_t* slot = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<uintptr_t>(L) + rbx_struct::state_top)
+                    - rbx_struct::tvalue_size;
+    *reinterpret_cast<void**>(slot) = obj;
+    *reinterpret_cast<int32_t*>(slot + rbx_struct::tvalue_tt_off) = tt;
+}
+
 int l_debug_getproto(lua_State* L) {
     const bool active = (g_api.gettop(L) >= 3 && g_api.toboolean(L, 3) != 0);
     if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1)) {
@@ -913,16 +1112,27 @@ int l_debug_getproto(lua_State* L) {
         return 1;
     }
     void* sub = p_arr[idx - 1];
+    if (active) {
+        g_api.createtable(L, 0, 0);
+        std::vector<std::pair<void*, uint8_t>> objs;
+        collect_gc_objects(L, (1u << LUA_TFUNCTION), objs);
+        int out_idx = 1;
+        for (const auto& [obj, tt] : objs) {
+            const auto* fn_cl = reinterpret_cast<const uint8_t*>(obj);
+            if (fn_cl[rbx_struct::cl_isC] == 0) {
+                void* fn_proto = *reinterpret_cast<void* const*>(fn_cl + rbx_struct::cl_l_p);
+                if (fn_proto == sub) {
+                    push_gc_closure(L, obj);
+                    g_api.rawseti(L, -2, out_idx++);
+                }
+            }
+        }
+        return 1;
+    }
     const uint8_t nups = *reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(sub) + rbx_struct::proto_nups);
     void* env = *reinterpret_cast<void* const*>(cl + rbx_struct::cl_env);
     void* sub_cl = g_api.newlclosure(L, nups, env, sub);
-    if (active) {
-        g_api.createtable(L, 1, 0);
-        push_gc_closure(L, sub_cl);
-        g_api.rawseti(L, -2, 1);
-    } else {
-        push_gc_closure(L, sub_cl);
-    }
+    push_gc_closure(L, sub_cl);
     return 1;
 }
 
@@ -1018,6 +1228,268 @@ int l_debug_setstack(lua_State* L) {
     std::memcpy(frame_base + static_cast<size_t>(idx - 1) * rbx_struct::tvalue_size,
                 src_tv, rbx_struct::tvalue_size);
     return 0;
+}
+
+int l_debug_setsafeenv(lua_State* L) {
+    if (g_api.setsafeenv && g_api.type(L, 1) == LUA_TTABLE) {
+        g_api.setsafeenv(L, 1, g_api.toboolean(L, 2) ? 1 : 0);
+    }
+    return 0;
+}
+
+int l_getgc(lua_State* L) {
+    const bool include_tables = (g_api.gettop(L) >= 1 && g_api.toboolean(L, 1) != 0);
+    uint32_t mask = (1u << LUA_TFUNCTION);
+    if (include_tables) mask |= (1u << LUA_TTABLE);
+    std::vector<std::pair<void*, uint8_t>> objs;
+    collect_gc_objects(L, mask, objs);
+    g_api.createtable(L, static_cast<int>(objs.size()), 0);
+    int idx = 1;
+    for (const auto& [obj, tt] : objs) {
+        push_gc_object(L, obj, tt);
+        g_api.rawseti(L, -2, idx++);
+    }
+    return 1;
+}
+
+int l_filtergc(lua_State* L) {
+    const std::string kind = to_std_string(L, 1);
+    const bool has_opts = (g_api.gettop(L) >= 2 && g_api.type(L, 2) == LUA_TTABLE);
+    const bool return_one = (g_api.gettop(L) >= 3 && g_api.toboolean(L, 3) != 0);
+
+    std::vector<std::pair<void*, uint8_t>> objs;
+    if (kind == "table") {
+        collect_gc_objects(L, (1u << LUA_TTABLE), objs);
+    } else if (kind == "function") {
+        collect_gc_objects(L, (1u << LUA_TFUNCTION), objs);
+    } else {
+        g_api.createtable(L, 0, 0);
+        return 1;
+    }
+
+    if (!return_one) {
+        g_api.createtable(L, 0, 0);
+    }
+    int out_idx = 1;
+
+    for (const auto& [obj, tt] : objs) {
+        push_gc_object(L, obj, tt);
+        bool match = true;
+        if (has_opts && kind == "table") {
+            // Check Metatable
+            g_api.getfield(L, 2, "Metatable");
+            if (g_api.type(L, -1) != LUA_TNIL) {
+                if (g_api.getmetatable(L, -2)) {
+                    if (!g_api.rawequal(L, -1, -2)) match = false;
+                    pop(L, 1);
+                } else {
+                    match = false;
+                }
+            }
+            pop(L, 1);
+
+            // Check Keys (array of keys that must exist with non-nil value)
+            if (match) {
+                g_api.getfield(L, 2, "Keys");
+                if (g_api.type(L, -1) == LUA_TTABLE) {
+                    g_api.pushnil(L);
+                    while (g_api.next(L, -2) != 0) {
+                        g_api.pushvalue(L, -1);
+                        g_api.rawget(L, -5);
+                        if (g_api.type(L, -1) == LUA_TNIL) {
+                            match = false;
+                            pop(L, 2);
+                            break;
+                        }
+                        pop(L, 2);
+                    }
+                }
+                pop(L, 1);
+            }
+
+            // Check Values (array of values that must exist in table)
+            if (match) {
+                g_api.getfield(L, 2, "Values");
+                if (g_api.type(L, -1) == LUA_TTABLE) {
+                    g_api.pushnil(L);
+                    while (g_api.next(L, -2) != 0) {
+                        bool found_val = false;
+                        g_api.pushnil(L);
+                        while (g_api.next(L, -5) != 0) {
+                            if (g_api.rawequal(L, -1, -3)) {
+                                found_val = true;
+                                pop(L, 2);
+                                break;
+                            }
+                            pop(L, 1);
+                        }
+                        pop(L, 1);
+                        if (!found_val) {
+                            match = false;
+                            pop(L, 1);
+                            break;
+                        }
+                    }
+                }
+                pop(L, 1);
+            }
+
+            // Check KeyValuePairs
+            if (match) {
+                g_api.getfield(L, 2, "KeyValuePairs");
+                if (g_api.type(L, -1) == LUA_TTABLE) {
+                    g_api.pushnil(L);
+                    while (g_api.next(L, -2) != 0) {
+                        g_api.pushvalue(L, -2);
+                        g_api.rawget(L, -5);
+                        if (!g_api.rawequal(L, -1, -2)) {
+                            match = false;
+                            pop(L, 3);
+                            break;
+                        }
+                        pop(L, 2);
+                    }
+                }
+                pop(L, 1);
+            }
+        } else if (has_opts && kind == "function") {
+            const auto* fn_cl = reinterpret_cast<const uint8_t*>(obj);
+            if (fn_cl[rbx_struct::cl_isC] != 0) {
+                match = false;
+            }
+            if (match) {
+                g_api.getfield(L, 2, "IgnoreExecutor");
+                if (g_api.type(L, -1) == LUA_TBOOLEAN && g_api.toboolean(L, -1) != 0) {
+                    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegClosures);
+                    if (g_api.type(L, -1) == LUA_TTABLE) {
+                        g_api.pushvalue(L, -3);
+                        g_api.rawget(L, -2);
+                        if (g_api.type(L, -1) == LUA_TBOOLEAN && g_api.toboolean(L, -1) != 0) {
+                            match = false;
+                        }
+                        pop(L, 1);
+                    }
+                    pop(L, 1);
+                }
+                pop(L, 1);
+            }
+            if (match) {
+                g_api.getfield(L, 2, "Constants");
+                if (g_api.type(L, -1) == LUA_TTABLE) {
+                    const auto* proto = *reinterpret_cast<const uint8_t* const*>(fn_cl + rbx_struct::cl_l_p);
+                    const int32_t sizek = proto ? *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizek) : 0;
+                    const uint8_t* k = proto ? *reinterpret_cast<const uint8_t* const*>(proto + rbx_struct::proto_k) : nullptr;
+                    g_api.pushnil(L);
+                    while (g_api.next(L, -2) != 0) {
+                        bool found_k = false;
+                        if (k && sizek > 0) {
+                            for (int32_t i = 0; i < sizek; ++i) {
+                                push_raw_tvalue(L, k + static_cast<size_t>(i) * rbx_struct::tvalue_size);
+                                if (g_api.rawequal(L, -1, -2)) {
+                                    found_k = true;
+                                    pop(L, 1);
+                                    break;
+                                }
+                                pop(L, 1);
+                            }
+                        }
+                        pop(L, 1);
+                        if (!found_k) {
+                            match = false;
+                            pop(L, 1);
+                            break;
+                        }
+                    }
+                }
+                pop(L, 1);
+            }
+            if (match) {
+                g_api.getfield(L, 2, "Upvalues");
+                if (g_api.type(L, -1) == LUA_TTABLE) {
+                    g_api.pushnil(L);
+                    while (g_api.next(L, -2) != 0) {
+                        bool found_u = false;
+                        for (int u = 1; ; ++u) {
+                            if (!g_api.getupvalue(L, -4, u)) break;
+                            if (g_api.rawequal(L, -1, -2)) {
+                                found_u = true;
+                                pop(L, 1);
+                                break;
+                            }
+                            pop(L, 1);
+                        }
+                        pop(L, 1);
+                        if (!found_u) {
+                            match = false;
+                            pop(L, 1);
+                            break;
+                        }
+                    }
+                }
+                pop(L, 1);
+            }
+        }
+
+        if (match) {
+            if (return_one) {
+                return 1;
+            }
+            g_api.rawseti(L, -2, out_idx++);
+        } else {
+            pop(L, 1);
+        }
+    }
+
+    if (return_one) {
+        g_api.pushnil(L);
+    }
+    return 1;
+}
+
+int l_getinstances(lua_State* L) {
+    // Use game's metatable as the canonical Instance metatable
+    const void* inst_mt = nullptr;
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegRenv);
+    if (g_api.type(L, -1) == LUA_TTABLE) {
+        g_api.getfield(L, -1, "game");
+        if (g_api.type(L, -1) == LUA_TUSERDATA && g_api.getmetatable(L, -1)) {
+            inst_mt = g_api.topointer(L, -1);
+            pop(L, 1);
+        }
+        pop(L, 1);
+    }
+    pop(L, 1);
+
+    g_api.createtable(L, 0, 0);
+    if (!inst_mt) return 1;
+
+    std::vector<std::pair<void*, uint8_t>> objs;
+    collect_gc_objects(L, (1u << LUA_TUSERDATA), objs);
+    std::unordered_set<void*> seen;
+    int idx = 1;
+    for (const auto& [obj, tt] : objs) {
+        push_gc_object(L, obj, tt);
+        bool is_inst = false;
+        void* raw_inst = nullptr;
+        if (g_api.getmetatable(L, -1)) {
+            if (g_api.topointer(L, -1) == inst_mt) {
+                void* ud = g_api.touserdata(L, -2);
+                if (ud) {
+                    raw_inst = *reinterpret_cast<void* const*>(ud);
+                    if (raw_inst && seen.insert(raw_inst).second) {
+                        is_inst = true;
+                    }
+                }
+            }
+            pop(L, 1);
+        }
+        if (is_inst) {
+            g_api.rawseti(L, -2, idx++);
+        } else {
+            pop(L, 1);
+        }
+    }
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1283,9 +1755,14 @@ NSString* resolve_workspace_path(const std::string& rel) {
 
 int l_readfile(lua_State* L) {
     @autoreleasepool {
-        NSString* p = resolve_workspace_path(to_std_string(L, 1));
+        const std::string rel = to_std_string(L, 1);
+        NSString* p = resolve_workspace_path(rel);
         NSData* d = p ? [NSData dataWithContentsOfFile:p] : nil;
         if (!d) {
+            if (g_api.error) {
+                g_api.pushstring(L, ("file does not exist: " + rel).c_str());
+                g_api.error(L);
+            }
             g_api.pushnil(L);
             return 1;
         }
@@ -1638,6 +2115,52 @@ std::string decode_b64_or_raw(const std::string& in) {
     }
 }
 
+int l_crypt_random(lua_State* L) {
+    int len = g_api.tointegerx(L, 1, nullptr);
+    if (len < 0) len = 0;
+    if (len > 65536) len = 65536;
+    std::string buf(static_cast<size_t>(len), '\0');
+    if (len > 0) {
+        arc4random_buf(buf.data(), buf.size());
+    }
+    push_std_string(L, buf);
+    return 1;
+}
+
+int l_crypt_hmac(lua_State* L) {
+    @autoreleasepool {
+        const std::string key = to_std_string(L, 1);
+        const std::string data = to_std_string(L, 2);
+        std::string algo = (g_api.gettop(L) >= 3 && g_api.type(L, 3) == LUA_TSTRING)
+                               ? to_std_string(L, 3)
+                               : "sha256";
+        std::transform(algo.begin(), algo.end(), algo.begin(), ::tolower);
+
+        CCHmacAlgorithm cc_algo = kCCHmacAlgSHA256;
+        size_t digest_len = CC_SHA256_DIGEST_LENGTH;
+        if (algo == "md5") {
+            cc_algo = kCCHmacAlgMD5;
+            digest_len = CC_MD5_DIGEST_LENGTH;
+        } else if (algo == "sha1") {
+            cc_algo = kCCHmacAlgSHA1;
+            digest_len = CC_SHA1_DIGEST_LENGTH;
+        } else if (algo == "sha384") {
+            cc_algo = kCCHmacAlgSHA384;
+            digest_len = CC_SHA384_DIGEST_LENGTH;
+        } else if (algo == "sha512") {
+            cc_algo = kCCHmacAlgSHA512;
+            digest_len = CC_SHA512_DIGEST_LENGTH;
+        }
+
+        uint8_t digest[CC_SHA512_DIGEST_LENGTH]{};
+        CCHmac(cc_algo, key.data(), key.size(), data.data(), data.size(), digest);
+        NSData* d = [NSData dataWithBytes:digest length:digest_len];
+        NSString* b64 = [d base64EncodedStringWithOptions:0];
+        g_api.pushstring(L, b64 ? [b64 UTF8String] : "");
+        return 1;
+    }
+}
+
 int l_crypt_encrypt(lua_State* L) {
     @autoreleasepool {
         const std::string data = to_std_string(L, 1);
@@ -1714,25 +2237,81 @@ int l_crypt_decrypt(lua_State* L) {
 
 int l_lz4compress(lua_State* L) {
     const std::string in = to_std_string(L, 1);
-    // Store uncompressed data using raw LZ4 literal-only block(s) so any size round-trips cleanly
-    std::string out;
-    size_t pos = 0;
-    while (pos < in.size() || (in.empty() && out.empty())) {
-        size_t chunk = in.size() - pos;
-        uint8_t token = static_cast<uint8_t>((chunk >= 15 ? 15 : chunk) << 4);
-        out.push_back(static_cast<char>(token));
-        if (chunk >= 15) {
-            size_t rem = chunk - 15;
-            while (rem >= 255) {
-                out.push_back(static_cast<char>(255));
-                rem -= 255;
-            }
-            out.push_back(static_cast<char>(rem));
-        }
-        out.append(in.data() + pos, chunk);
-        pos += chunk;
-        if (in.empty()) break;
+    const size_t n = in.size();
+    if (n == 0) {
+        g_api.pushstring(L, "");
+        return 1;
     }
+
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(in.data());
+    std::string out;
+    out.reserve(n + n / 255 + 16);
+
+    auto write_len = [&](size_t len) {
+        while (len >= 255) {
+            out.push_back(static_cast<char>(255));
+            len -= 255;
+        }
+        out.push_back(static_cast<char>(len));
+    };
+
+    static constexpr size_t kHashLog = 12;
+    static constexpr size_t kHashSize = 1u << kHashLog;
+    std::vector<int32_t> table(kHashSize, -1);
+
+    auto hash4 = [](const uint8_t* p) -> uint32_t {
+        uint32_t v = 0;
+        std::memcpy(&v, p, 4);
+        return (v * 2654435761u) >> (32 - kHashLog);
+    };
+
+    size_t anchor = 0;
+    size_t pos = 0;
+    const size_t match_limit = (n >= 12) ? (n - 12) : 0;
+
+    while (pos < match_limit) {
+        const uint32_t h = hash4(src + pos);
+        const int32_t ref = table[h];
+        table[h] = static_cast<int32_t>(pos);
+
+        if (ref >= 0 && (pos - static_cast<size_t>(ref)) <= 65535 &&
+            std::memcmp(src + ref, src + pos, 4) == 0) {
+            size_t match_len = 4;
+            const size_t max_end = (n >= 5) ? (n - 5) : n;
+            while (pos + match_len < max_end && src[ref + match_len] == src[pos + match_len]) {
+                ++match_len;
+            }
+
+            const size_t lit_len = pos - anchor;
+            const size_t ml_code = match_len - 4;
+            const uint8_t token = static_cast<uint8_t>(
+                ((lit_len >= 15 ? 15 : lit_len) << 4) | (ml_code >= 15 ? 15 : ml_code));
+            out.push_back(static_cast<char>(token));
+            if (lit_len >= 15) write_len(lit_len - 15);
+            if (lit_len > 0) out.append(reinterpret_cast<const char*>(src + anchor), lit_len);
+
+            const uint16_t offset = static_cast<uint16_t>(pos - static_cast<size_t>(ref));
+            out.push_back(static_cast<char>(offset & 0xff));
+            out.push_back(static_cast<char>((offset >> 8) & 0xff));
+
+            if (ml_code >= 15) write_len(ml_code - 15);
+
+            pos += match_len;
+            anchor = pos;
+            if (pos > 2 && pos < match_limit) {
+                table[hash4(src + pos - 2)] = static_cast<int32_t>(pos - 2);
+            }
+        } else {
+            ++pos;
+        }
+    }
+
+    const size_t last_lit = n - anchor;
+    const uint8_t token = static_cast<uint8_t>((last_lit >= 15 ? 15 : last_lit) << 4);
+    out.push_back(static_cast<char>(token));
+    if (last_lit >= 15) write_len(last_lit - 15);
+    if (last_lit > 0) out.append(reinterpret_cast<const char*>(src + anchor), last_lit);
+
     push_std_string(L, out);
     return 1;
 }
@@ -1912,6 +2491,9 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     g_api.createtable(L_vm, 0, 0);
     g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegHooks);
 
+    g_api.createtable(L_vm, 0, 0);
+    g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegOrigHooks);
+
     // 2. Save real Game VM globals as __alterror_renv
     g_api.pushvalue(L_vm, LUA_GLOBALSINDEX);
     g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegRenv);
@@ -1939,15 +2521,27 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "islclosure", l_islclosure);
     register_fn(L_vm, -1, "isexecutorclosure", l_isexecutorclosure);
     register_fn(L_vm, -1, "newcclosure", l_newcclosure);
+    register_fn(L_vm, -1, "isnewcclosure", l_isnewcclosure);
+    register_fn(L_vm, -1, "newlclosure", l_newlclosure);
     register_fn(L_vm, -1, "clonefunction", l_clonefunction);
     register_fn(L_vm, -1, "hookfunction", l_hookfunction);
+    register_fn(L_vm, -1, "restorefunction", l_restorefunction);
+    register_fn(L_vm, -1, "isfunctionhooked", l_isfunctionhooked);
     register_fn(L_vm, -1, "__alterror_get_hook", l_get_hook);
 
     register_fn(L_vm, -1, "getrawmetatable", l_getrawmetatable);
     register_fn(L_vm, -1, "setrawmetatable", l_setrawmetatable);
     register_fn(L_vm, -1, "setreadonly", l_setreadonly);
     register_fn(L_vm, -1, "isreadonly", l_isreadonly);
+    register_fn(L_vm, -1, "makereadonly", l_makereadonly);
+    register_fn(L_vm, -1, "makewritable", l_makewritable);
     register_fn(L_vm, -1, "getnamecallmethod", l_getnamecallmethod);
+    register_fn(L_vm, -1, "setnamecallmethod", l_setnamecallmethod);
+
+    register_fn(L_vm, -1, "getgc", l_getgc);
+    register_fn(L_vm, -1, "filtergc", l_filtergc);
+    register_fn(L_vm, -1, "getinstances", l_getinstances);
+    register_fn(L_vm, -1, "__alterror_debug_setsafeenv", l_debug_setsafeenv);
 
     register_fn(L_vm, -1, "__alterror_debug_getupvalue", l_debug_getupvalue);
     register_fn(L_vm, -1, "__alterror_debug_setupvalue", l_debug_setupvalue);
@@ -1996,6 +2590,8 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "encrypt", l_crypt_encrypt);
     register_fn(L_vm, -1, "decrypt", l_crypt_decrypt);
     register_fn(L_vm, -1, "hash", l_crypt_hash);
+    register_fn(L_vm, -1, "hmac", l_crypt_hmac);
+    register_fn(L_vm, -1, "random", l_crypt_random);
     register_fn(L_vm, -1, "generatebytes", l_crypt_generatebytes);
     register_fn(L_vm, -1, "generatekey", l_crypt_generatekey);
     g_api.setfield(L_vm, -2, "crypt");

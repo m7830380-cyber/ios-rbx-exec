@@ -91,6 +91,8 @@ genv.setthreadcontext = setthreadidentity
 genv.isgameactive = isrbxactive
 
 -- base64 / crypt / http aliases
+genv.base64encode = crypt.base64encode
+genv.base64decode = crypt.base64decode
 genv.base64_encode = crypt.base64encode
 genv.base64_decode = crypt.base64decode
 genv.base64 = {
@@ -106,6 +108,7 @@ genv.http = { request = request }
 genv.toclipboard = setclipboard
 genv.consoleprint = rconsoleprint
 genv.rconsoleinfo = rconsoleprint
+genv.rconsoleerror = rconsoleerr
 genv.rconsoleclear = function() end
 genv.consoleclear = genv.rconsoleclear
 genv.rconsolecreate = function() end
@@ -145,21 +148,33 @@ genv.fireproximityprompt = function(pp)
 end
 
 genv.fireclickdetector = function(cd, dist)
+    if typeof(cd) == "Instance" and cd:IsA("ClickDetector") then
+        local players = game:GetService("Players")
+        genv.firesignal(cd.MouseClick, players.LocalPlayer)
+    end
 end
 
 genv.firetouchinterest = function(p1, p2, toggle)
-end
-
-genv.getinstances = function()
-    local list = {}
-    for _, v in ipairs(game:GetDescendants()) do
-        table.insert(list, v)
+    if typeof(p1) ~= "Instance" or typeof(p2) ~= "Instance" then return end
+    local is_begin = (toggle == 0 or toggle == true)
+    local is_end = (toggle == 1 or toggle == false)
+    if is_begin then
+        genv.firesignal(p2.Touched, p1)
+        genv.firesignal(p1.Touched, p2)
+    elseif is_end then
+        genv.firesignal(p2.TouchEnded, p1)
+        genv.firesignal(p1.TouchEnded, p2)
     end
-    return list
 end
 
 genv.getnilinstances = function()
-    return {}
+    local out = {}
+    for _, v in ipairs(getinstances()) do
+        if v ~= game and v.Parent == nil then
+            table.insert(out, v)
+        end
+    end
+    return out
 end
 
 genv.getscripts = function()
@@ -187,23 +202,148 @@ genv.getsenv = function(scr)
     return {}
 end
 
-genv.getgc = function(includeTables)
-    local out = {}
-    for _, v in pairs(renv) do
-        if type(v) == "function" or (includeTables and type(v) == "table") then
-            table.insert(out, v)
+do
+    local signal_buckets = {}
+    local function get_bucket(sig, create)
+        for i = #signal_buckets, 1, -1 do
+            local b = signal_buckets[i]
+            local ok, eq = pcall(function() return b.sig == sig end)
+            if ok and eq then return b end
         end
+        if not create then return nil end
+        local b = { sig = sig, entries = {} }
+        table.insert(signal_buckets, b)
+        return b
     end
-    for _, v in pairs(genv) do
-        if type(v) == "function" or (includeTables and type(v) == "table") then
-            table.insert(out, v)
-        end
-    end
-    return out
-end
 
-genv.getconnections = function(sig)
-    return {}
+    local ok_sig, sample_sig = pcall(function() return game.Changed end)
+    if ok_sig and sample_sig then
+        local smt = getrawmetatable(sample_sig)
+        if type(smt) == "table" then
+            local was_ro = isreadonly(smt)
+            setreadonly(smt, false)
+            local orig_idx = smt.__index
+            local orig_nc = smt.__namecall
+
+            local function wrapped_connect(sig, method_fn, is_once, fn)
+                if type(fn) ~= "function" then
+                    return method_fn(sig, fn)
+                end
+                local entry
+                entry = {
+                    Function = fn,
+                    Enabled = true,
+                    Thread = nil,
+                    ForeignState = false,
+                    _conn = nil,
+                }
+                function entry:Disable()
+                    self.Enabled = false
+                end
+                function entry:Enable()
+                    self.Enabled = true
+                end
+                function entry:Fire(...)
+                    if self.Enabled then
+                        task.spawn(self.Function, ...)
+                    end
+                end
+                function entry:Defer(...)
+                    if self.Enabled then
+                        task.defer(self.Function, ...)
+                    end
+                end
+                function entry:Disconnect()
+                    self.Enabled = false
+                    if self._conn and self._conn.Connected then
+                        self._conn:Disconnect()
+                    end
+                    local b = get_bucket(sig, false)
+                    if b then
+                        for i = #b.entries, 1, -1 do
+                            if b.entries[i] == self then
+                                table.remove(b.entries, i)
+                            end
+                        end
+                    end
+                end
+
+                local real_conn = method_fn(sig, function(...)
+                    if is_once then
+                        entry.Enabled = false
+                    end
+                    if entry.Enabled then
+                        return fn(...)
+                    end
+                end)
+                entry._conn = real_conn
+                local b = get_bucket(sig, true)
+                table.insert(b.entries, entry)
+                return real_conn
+            end
+
+            if type(orig_idx) == "function" then
+                smt.__index = function(self, key)
+                    if checkcaller() and (key == "Connect" or key == "connect" or key == "Once") then
+                        local m = orig_idx(self, key)
+                        if type(m) == "function" then
+                            return function(s, fn)
+                                return wrapped_connect(s, m, key == "Once", fn)
+                            end
+                        end
+                        return m
+                    end
+                    return orig_idx(self, key)
+                end
+            end
+
+            if type(orig_nc) == "function" then
+                smt.__namecall = function(self, ...)
+                    if checkcaller() then
+                        local method = getnamecallmethod()
+                        if method == "Connect" or method == "connect" or method == "Once" then
+                            local m = type(orig_idx) == "function" and orig_idx(self, method) or orig_idx[method]
+                            if type(m) == "function" then
+                                return wrapped_connect(self, m, method == "Once", ...)
+                            end
+                        end
+                    end
+                    return orig_nc(self, ...)
+                end
+            end
+
+            if was_ro then setreadonly(smt, true) end
+        end
+    end
+
+    genv.getconnections = function(sig)
+        local b = get_bucket(sig, false)
+        if not b then return {} end
+        local out = {}
+        for i = #b.entries, 1, -1 do
+            local e = b.entries[i]
+            if e._conn and not e._conn.Connected then
+                table.remove(b.entries, i)
+            else
+                table.insert(out, 1, e)
+            end
+        end
+        return out
+    end
+
+    genv.getconnection = function(sig, idx)
+        local conns = genv.getconnections(sig)
+        return conns[idx or 1]
+    end
+
+    genv.firesignal = function(sig, ...)
+        local conns = genv.getconnections(sig)
+        for _, e in ipairs(conns) do
+            if e.Enabled and (not e._conn or e._conn.Connected) then
+                task.spawn(e.Function, ...)
+            end
+        end
+    end
 end
 
 -- cache library
@@ -229,6 +369,17 @@ if type(debug) == "table" then
     dbg.getprotos = __alterror_debug_getprotos
     dbg.getstack = __alterror_debug_getstack
     dbg.setstack = __alterror_debug_setstack
+    dbg.getregistry = getreg
+    genv.getregistry = getreg
+    dbg.setsafeenv = __alterror_debug_setsafeenv
+    dbg.getsafeenv = function(t)
+        return type(t) == "table" and isreadonly(t) or false
+    end
+    dbg.isvalidlevel = function(level)
+        if type(level) ~= "number" or level < 0 then return false end
+        local ok, f = pcall(debug.info, level + 1, "f")
+        return ok and f ~= nil
+    end
     dbg.getinfo = function(fn)
         local target = fn
         if type(target) == "number" then

@@ -137,6 +137,7 @@ namespace luau {
     inline constexpr uintptr_t luaF_newproto   = 0x18bfa9c;
     inline constexpr uintptr_t luaF_newLclosure= 0x18bfe38;
     inline constexpr uintptr_t luaC_barrierf   = 0x18c1440;
+    inline constexpr uintptr_t luaM_visitgco   = 0x18c72c4;
     inline constexpr uintptr_t luaS_newlstr    = 0x18c999c;
     inline constexpr uintptr_t read_proto      = 0x18d3788;
 

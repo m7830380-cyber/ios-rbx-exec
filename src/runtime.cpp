@@ -376,10 +376,52 @@ void monitor_loop() {
                      "[Alterror] Initialized, RobloxLib base = 0x%llx",
                      static_cast<unsigned long long>(base));
 
+    uint64_t stall_ticks = 0;
+    uint64_t stall_start_steps = 0;
+    uint64_t last_reported_queued = 0;
+
     while (true) {
         for (void* job : find_unhooked_whsj_jobs(base)) {
             install_whsj_vtable_hook(base, job);
         }
+
+        size_t pending_count = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_queue_mtx);
+            pending_count = g_script_queue.size();
+        }
+        const uint64_t q = g_queued_count.load(std::memory_order_relaxed);
+        const uint64_t e = g_executed_count.load(std::memory_order_relaxed);
+        if (pending_count > 0 && q != last_reported_queued) {
+            if (stall_ticks == 0) {
+                stall_start_steps = g_step_count.load(std::memory_order_relaxed);
+            }
+            ++stall_ticks;
+            if (stall_ticks >= 4) {
+                last_reported_queued = q;
+                const uint64_t s2 = g_step_count.load(std::memory_order_relaxed);
+                void* job = g_hooked_job.load(std::memory_order_acquire);
+                uintptr_t vptr = 0;
+                if (job) {
+                    vptr = __atomic_load_n(reinterpret_cast<const uintptr_t*>(job), __ATOMIC_RELAXED);
+                }
+                std::ostringstream oss;
+                oss << "[Alterror] Queue stalled: queued=" << q
+                    << " exec=" << e
+                    << " steps=" << stall_start_steps << "->" << s2
+                    << " sc=0x" << std::hex << g_last_sc.load(std::memory_order_relaxed)
+                    << " owners=" << std::dec << g_last_owners.load(std::memory_order_relaxed)
+                    << " l0=0x" << std::hex << g_last_l0.load(std::memory_order_relaxed)
+                    << " job=0x" << reinterpret_cast<uintptr_t>(job)
+                    << " vptr=0x" << vptr
+                    << " hook_vt=0x" << reinterpret_cast<uintptr_t>(&g_custom_vtable[2]);
+                rbx_log(3, oss.str().c_str());
+                stall_ticks = 0;
+            }
+        } else {
+            stall_ticks = 0;
+        }
+
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
 }

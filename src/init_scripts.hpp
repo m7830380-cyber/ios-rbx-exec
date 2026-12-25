@@ -167,6 +167,16 @@ genv.firetouchinterest = function(p1, p2, toggle)
     end
 end
 
+if not genv.getinstances then
+    genv.getinstances = function()
+        local list = {}
+        for _, v in ipairs(game:GetDescendants()) do
+            table.insert(list, v)
+        end
+        return list
+    end
+end
+
 genv.getnilinstances = function()
     local out = {}
     for _, v in ipairs(getinstances()) do
@@ -200,6 +210,23 @@ end
 
 genv.getsenv = function(scr)
     return {}
+end
+
+if not genv.getgc then
+    genv.getgc = function(includeTables)
+        local out = {}
+        for _, v in pairs(renv) do
+            if type(v) == "function" or (includeTables and type(v) == "table") then
+                table.insert(out, v)
+            end
+        end
+        for _, v in pairs(genv) do
+            if type(v) == "function" or (includeTables and type(v) == "table") then
+                table.insert(out, v)
+            end
+        end
+        return out
+    end
 end
 
 do

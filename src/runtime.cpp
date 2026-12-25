@@ -71,6 +71,11 @@ std::atomic<uintptr_t> g_last_ctrl{0};
 std::atomic<long>      g_last_owners{-999};
 std::atomic<uintptr_t> g_last_l0{0};
 std::atomic<uintptr_t> g_last_l1{0};
+std::atomic<uint64_t>  g_queued_count{0};
+std::atomic<uint64_t>  g_executed_count{0};
+std::atomic<int>       g_last_defer_rc{-999};
+std::atomic<size_t>    g_last_len{0};
+std::string            g_last_chunk;
 whsj_step_fn           g_orig_whsj_step = nullptr;
 uintptr_t              g_custom_vtable[16]{};
 std::once_flag         g_vtable_init_once;
@@ -205,8 +210,18 @@ void execute_on_vm(uintptr_t base, lua_State* L_vm, const PendingScript& job) {
     }
 
     apply_executor_env(base, T);
-    p_task_defer(T);
+    const int defer_rc = p_task_defer(T);
+    g_last_defer_rc.store(defer_rc, std::memory_order_relaxed);
+    g_executed_count.fetch_add(1, std::memory_order_relaxed);
     p_settop(L_vm, saved_top);
+
+    if (job.chunk_name != "@alterror_init") {
+        std::ostringstream oss;
+        oss << "[Alterror] Scheduled " << job.chunk_name
+            << " (" << job.source.size() << " bytes, defer_rc=" << defer_rc
+            << ", sc=0x" << std::hex << g_last_sc.load(std::memory_order_relaxed) << ")";
+        rbx_log(1, oss.str().c_str());
+    }
 }
 
 void* resolve_script_context(uintptr_t /*base*/, void* job) noexcept {
@@ -449,11 +464,23 @@ void http_server_loop() {
                 send_http_response(client, 400, "application/json", "{\"error\":\"empty body\"}");
             }
         } else if (head.rfind("GET /status", 0) == 0) {
+            std::string last_chunk;
+            size_t q_pending = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_queue_mtx);
+                last_chunk = g_last_chunk;
+                q_pending = g_script_queue.size();
+            }
             std::ostringstream oss;
-            oss << std::hex
-                << "{\"name\":\"Alterror\",\"version\":\"2.750.2040\",\"attached\":"
+            oss << "{\"name\":\"Alterror\",\"version\":\"2.750.2040\",\"attached\":"
                 << (g_attached.load(std::memory_order_acquire) ? "true" : "false")
                 << ",\"steps\":" << std::dec << g_step_count.load(std::memory_order_relaxed)
+                << ",\"queued\":" << g_queued_count.load(std::memory_order_relaxed)
+                << ",\"pending\":" << q_pending
+                << ",\"executed\":" << g_executed_count.load(std::memory_order_relaxed)
+                << ",\"last_defer_rc\":" << g_last_defer_rc.load(std::memory_order_relaxed)
+                << ",\"last_len\":" << g_last_len.load(std::memory_order_relaxed)
+                << ",\"last_chunk\":\"" << last_chunk << "\""
                 << ",\"job\":\"0x" << std::hex << reinterpret_cast<uintptr_t>(g_hooked_job.load(std::memory_order_relaxed)) << "\""
                 << ",\"sc\":\"0x" << g_last_sc.load(std::memory_order_relaxed) << "\""
                 << ",\"ctrl\":\"0x" << g_last_ctrl.load(std::memory_order_relaxed) << "\""
@@ -491,8 +518,22 @@ void start_runtime() {
 }
 
 void enqueue_script(std::string source, std::string chunk_name) {
-    std::lock_guard<std::mutex> lk(g_queue_mtx);
-    g_script_queue.push_back({std::move(source), std::move(chunk_name)});
+    const size_t len = source.size();
+    const bool is_init = (chunk_name == "@alterror_init");
+    const std::string chunk_copy = chunk_name;
+    {
+        std::lock_guard<std::mutex> lk(g_queue_mtx);
+        g_last_chunk = chunk_copy;
+        g_last_len.store(len, std::memory_order_relaxed);
+        g_queued_count.fetch_add(1, std::memory_order_relaxed);
+        g_script_queue.push_back({std::move(source), std::move(chunk_name)});
+    }
+    if (!is_init) {
+        std::string msg = "[Alterror] Queued " + chunk_copy + " (" + std::to_string(len) +
+                          " bytes, attached=" + (is_attached() ? "1" : "0") +
+                          ", steps=" + std::to_string(g_step_count.load(std::memory_order_relaxed)) + ")";
+        rbx_log(1, msg.c_str());
+    }
 }
 
 bool is_attached() {

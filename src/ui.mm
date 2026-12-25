@@ -253,8 +253,10 @@
         [win addSubview:self.panelView];
         [win addSubview:self.toggleBtn];
         self.hostWindow = win;
-    } else {
+    } else if (!self.panelView.hidden) {
         [win bringSubviewToFront:self.panelView];
+        [win bringSubviewToFront:self.toggleBtn];
+    } else {
         [win bringSubviewToFront:self.toggleBtn];
     }
 }
@@ -309,9 +311,18 @@
 - (void)onExecute {
     [self dismissKeyboard];
     NSString* text = self.editorView.text;
-    if (text.length == 0) return;
+    if (text.length == 0) {
+        [self.execBtn setTitle:@"Empty!" forState:UIControlStateNormal];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+                           [self.execBtn setTitle:@"Execute" forState:UIControlStateNormal];
+                       });
+        return;
+    }
 
-    std::string src([text UTF8String]);
+    const char* utf8 = [text UTF8String];
+    if (!utf8 || utf8[0] == '\0') return;
+    std::string src(utf8);
     alterror::enqueue_script(std::move(src), "@alterror_ui");
 
     NSString* feedback = alterror::is_attached() ? @"Executed!" : @"Queued...";

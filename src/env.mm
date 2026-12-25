@@ -1164,6 +1164,11 @@ int l_httpget(lua_State* L) {
     }
     const std::string url = to_std_string(L, 1);
     const HttpResult res = perform_http(url, "GET", {}, {});
+    if ((!res.ok || !res.error.empty()) && g_api.stdout_printf) {
+        g_api.stdout_printf(3, "[Alterror] HttpGet failed (%s): status=%d err=%s",
+                            url.c_str(), res.status_code,
+                            res.error.empty() ? res.status_msg.c_str() : res.error.c_str());
+    }
     push_std_string(L, res.body);
     return 1;
 }
@@ -1176,6 +1181,11 @@ int l_httppost(lua_State* L) {
         ctype = to_std_string(L, 3);
     }
     const HttpResult res = perform_http(url, "POST", {{"Content-Type", ctype}}, body);
+    if ((!res.ok || !res.error.empty()) && g_api.stdout_printf) {
+        g_api.stdout_printf(3, "[Alterror] HttpPost failed (%s): status=%d err=%s",
+                            url.c_str(), res.status_code,
+                            res.error.empty() ? res.status_msg.c_str() : res.error.c_str());
+    }
     push_std_string(L, res.body);
     return 1;
 }

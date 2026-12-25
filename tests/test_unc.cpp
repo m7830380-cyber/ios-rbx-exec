@@ -450,8 +450,8 @@ int l_hookfunction(lua_State* L) {
         old_cl->nupvalues = new_cl->nupvalues;
         old_cl->env = new_cl->env;
         old_cl->l.p = new_cl->l.p;
-        luaC_barrier(L, old_cl, new_cl->env);
-        luaC_barrier(L, old_cl, new_cl->l.p);
+        luaC_barrierf(L, obj2gco(old_cl), obj2gco(new_cl->env));
+        luaC_barrierf(L, obj2gco(old_cl), obj2gco(new_cl->l.p));
         for (int i = 0; i < new_cl->nupvalues; ++i) {
             setobj2n(L, &old_cl->l.uprefs[i], &new_cl->l.uprefs[i]);
         }
@@ -476,8 +476,8 @@ int l_hookfunction(lua_State* L) {
                     old_cl->nupvalues = 0;
                     old_cl->env = thunk->env;
                     old_cl->l.p = thunk->l.p;
-                    luaC_barrier(L, old_cl, thunk->env);
-                    luaC_barrier(L, old_cl, thunk->l.p);
+                    luaC_barrierf(L, obj2gco(old_cl), obj2gco(thunk->env));
+                    luaC_barrierf(L, obj2gco(old_cl), obj2gco(thunk->l.p));
                 }
                 lua_pop(L, 1);
             }
@@ -583,7 +583,7 @@ int l_debug_setconstant(lua_State* L) {
     if (!p || idx < 1 || idx > p->sizek || lua_gettop(L) < 3) return 0;
     const TValue* val = luaA_toobject(L, 3);
     setobj(L, &p->k[idx - 1], val);
-    if (iscollectable(val)) luaC_barrier(L, obj2gco(p), gcvalue(val));
+    luaC_barrier(L, p, val);
     return 0;
 }
 
@@ -919,9 +919,9 @@ int l_crypt_encrypt(lua_State* L) {
         return 2;
     }
 #endif
-    std::string out(data, len);
-    for (size_t i = 0; i < out.size(); ++i) out[i] ^= key[i % key.size()] ^ iv[i % iv.size()];
-    std::string ct = b64_encode(reinterpret_cast<const uint8_t*>(out.data()), out.size());
+    std::string fallback(data, len);
+    for (size_t i = 0; i < fallback.size(); ++i) fallback[i] ^= key[i % key.size()] ^ iv[i % iv.size()];
+    std::string ct = b64_encode(reinterpret_cast<const uint8_t*>(fallback.data()), fallback.size());
     std::string iv_b = b64_encode(reinterpret_cast<const uint8_t*>(iv.data()), iv.size());
     lua_pushlstring(L, ct.data(), ct.size());
     lua_pushlstring(L, iv_b.data(), iv_b.size());
@@ -1315,7 +1315,7 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "isfolder", l_isfolder);
     reg_fn(L, -1, "makefolder", l_makefolder);
     reg_fn(L, -1, "delfile", l_delfile);
-    reg_fn(L, -1, "delfolder", l_delfolder);
+    reg_fn(L, -1, "delfolder", l_delfile);
 
     reg_fn(L, -1, "lz4compress", l_lz4compress);
     reg_fn(L, -1, "lz4decompress", l_lz4decompress);

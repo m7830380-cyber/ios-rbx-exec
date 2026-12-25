@@ -81,12 +81,15 @@ uintptr_t lua_state = (static_cast<uintptr_t>(hi) << 32) | lo;
 | `lua_getmetatable` | `0x18b1d30` |
 | `lua_getfenv` | `0x18b1e74` |
 | `lua_setfield` | `0x18b2010` |
-| `lua_pcall` | `0x18b2770` |
+| `lua_call` | `0x18b266c` |
+| `lua_pcallyieldable` | `0x18b2770` |
 | `lua_getupvalue` | `0x18b34d4` |
 | `lua_setupvalue` | `0x18b367c` |
 | `lua_topointer` | `0x18b0da8` |
 | `readProto` | `0x18d3788` |
+| `luaD_call` | `0x18bec8c` |
 | `lua_resume` | `0x18bf16c` |
+| `luaD_pcall` | `0x18bf608` |
 | `task.defer` | `0x23f51c4` |
 | `task.spawn` | `0x23f5664` |
 | `printidentity` | `0x23e8f7c` |

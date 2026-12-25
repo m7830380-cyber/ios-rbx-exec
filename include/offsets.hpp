@@ -121,7 +121,8 @@ namespace luau {
     inline constexpr uintptr_t lua_setmetatable= 0x18b2498;
     inline constexpr uintptr_t lua_setfenv     = 0x18b259c;
     inline constexpr uintptr_t lua_call        = 0x18b266c;
-    inline constexpr uintptr_t lua_pcall       = 0x18b2770;
+    inline constexpr uintptr_t lua_callyieldable = 0x18b2710;
+    inline constexpr uintptr_t lua_pcallyieldable = 0x18b2770; // requires active CClosure with cont; lua_pcall is LTO-stripped
     inline constexpr uintptr_t lua_getes       = 0x18b2c80;
     inline constexpr uintptr_t lua_error       = 0x18b2ed0;
     inline constexpr uintptr_t lua_next        = 0x18b2ed4;
@@ -130,7 +131,9 @@ namespace luau {
     inline constexpr uintptr_t lua_getupvalue  = 0x18b34d4;
     inline constexpr uintptr_t lua_setupvalue  = 0x18b367c;
     inline constexpr uintptr_t luaD_growstack  = 0x18be8cc;
+    inline constexpr uintptr_t luaD_call       = 0x18bec8c;
     inline constexpr uintptr_t lua_resume      = 0x18bf16c;
+    inline constexpr uintptr_t luaD_pcall      = 0x18bf608;
     inline constexpr uintptr_t luaF_newproto   = 0x18bfa9c;
     inline constexpr uintptr_t luaF_newLclosure= 0x18bfe38;
     inline constexpr uintptr_t luaC_barrierf   = 0x18c1440;

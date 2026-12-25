@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -73,6 +74,7 @@ namespace rbx_struct {
     constexpr size_t state_stack_last = 0x28;
     constexpr size_t state_ci         = 0x30;
     constexpr size_t state_top        = 0x38;
+    constexpr size_t state_stack      = 0x40;
     constexpr size_t state_base_ci    = 0x50;
     constexpr size_t state_gt         = 0x68;
 
@@ -161,7 +163,8 @@ struct Api {
     int         (*setmetatable)(lua_State*, int) = nullptr;
     int         (*setfenv)(lua_State*, int) = nullptr;
     void        (*call)(lua_State*, int, int) = nullptr;
-    int         (*pcall)(lua_State*, int, int, int) = nullptr;
+    void        (*luaD_call)(lua_State*, void*, int) = nullptr;
+    int         (*luaD_pcall)(lua_State*, void (*)(lua_State*, void*), void*, ptrdiff_t, ptrdiff_t) = nullptr;
     int         (*next)(lua_State*, int) = nullptr;
     void*       (*newuserdatatagged)(lua_State*, size_t, int) = nullptr;
     int         (*luau_load)(lua_State*, const char*, const char*, size_t, int) = nullptr;
@@ -235,7 +238,8 @@ void init_api(uintptr_t base) {
     g_api.setmetatable      = resolve<decltype(g_api.setmetatable)>(base, rbx::offsets::luau::lua_setmetatable);
     g_api.setfenv           = resolve<decltype(g_api.setfenv)>(base, rbx::offsets::luau::lua_setfenv);
     g_api.call              = resolve<decltype(g_api.call)>(base, rbx::offsets::luau::lua_call);
-    g_api.pcall             = resolve<decltype(g_api.pcall)>(base, rbx::offsets::luau::lua_pcall);
+    g_api.luaD_call         = resolve<decltype(g_api.luaD_call)>(base, rbx::offsets::luau::luaD_call);
+    g_api.luaD_pcall        = resolve<decltype(g_api.luaD_pcall)>(base, rbx::offsets::luau::luaD_pcall);
     g_api.next              = resolve<decltype(g_api.next)>(base, rbx::offsets::luau::lua_next);
     g_api.newuserdatatagged = resolve<decltype(g_api.newuserdatatagged)>(base, rbx::offsets::luau::lua_newudatatag);
     g_api.luau_load         = resolve<decltype(g_api.luau_load)>(base, rbx::offsets::luau::load);
@@ -284,6 +288,46 @@ inline void pop(lua_State* L, int n) {
 
 inline void push_std_string(lua_State* L, const std::string& s) {
     g_api.pushlstring(L, s.data(), s.size());
+}
+
+struct CallS {
+    uint8_t* func = nullptr;
+    int nresults = 0;
+};
+
+void f_call_trampoline(lua_State* L, void* ud) {
+    auto* c = static_cast<CallS*>(ud);
+    g_api.luaD_call(L, c->func, c->nresults);
+}
+
+int safe_pcall(lua_State* L, int nargs, int nresults, int errfunc) {
+    if (!g_api.luaD_pcall || !g_api.luaD_call) return 1;
+    uint8_t* top = *reinterpret_cast<uint8_t* const*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_top);
+    uint8_t* stack = *reinterpret_cast<uint8_t* const*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_stack);
+    if (!top || !stack) return 1;
+    uint8_t* func = top - static_cast<size_t>(nargs + 1) * rbx_struct::tvalue_size;
+    ptrdiff_t ef = 0;
+    if (errfunc != 0) {
+        const uint8_t* ef_tv = stack_tvalue_at(L, errfunc);
+        if (ef_tv) ef = ef_tv - stack;
+    }
+    CallS c{func, nresults};
+    const int status = g_api.luaD_pcall(L, &f_call_trampoline, &c, func - stack, ef);
+    if (nresults == LUA_MULTRET) {
+        uint8_t* new_top = *reinterpret_cast<uint8_t* const*>(
+            reinterpret_cast<uintptr_t>(L) + rbx_struct::state_top);
+        uint8_t* ci = *reinterpret_cast<uint8_t* const*>(
+            reinterpret_cast<uintptr_t>(L) + rbx_struct::state_ci);
+        if (ci && new_top) {
+            uint8_t* ci_top = *reinterpret_cast<uint8_t* const*>(ci + rbx_struct::ci_top);
+            if (new_top >= ci_top) {
+                *reinterpret_cast<uint8_t**>(ci + rbx_struct::ci_top) = new_top;
+            }
+        }
+    }
+    return status;
 }
 
 inline std::string to_std_string(lua_State* L, int idx) {
@@ -682,7 +726,7 @@ int l_hookfunction(lua_State* L) {
             if (compile_luau(thunk_src, bc) &&
                 load_luau_bytecode(g_api.base, L, "@alterror_hook_thunk", bc.data(), bc.size()) == 0) {
                 apply_executor_env(g_api.base, L);
-                if (g_api.pcall(L, 0, 1, 0) == 0 && g_api.type(L, -1) == LUA_TFUNCTION) {
+                if (safe_pcall(L, 0, 1, 0) == 0 && g_api.type(L, -1) == LUA_TFUNCTION) {
                     const auto* thunk = reinterpret_cast<const uint8_t*>(g_api.topointer(L, -1));
                     if (thunk && thunk[rbx_struct::cl_isC] == 0 && thunk[rbx_struct::cl_nupvalues] == old_nup) {
                         void* genv_tbl = *reinterpret_cast<void* const*>(thunk + rbx_struct::cl_env);
@@ -1813,10 +1857,14 @@ void run_lua_chunk(lua_State* L_vm, const char* name, const char* source) {
         return;
     }
     apply_executor_env(g_api.base, T);
-    if (g_api.pcall(T, 0, 0, 0) != 0) {
+    const int rc = safe_pcall(T, 0, 0, 0);
+    if (rc != 0) {
+        const int t = g_api.type(T, -1);
+        const char* tname = g_api.typename_fn ? g_api.typename_fn(T, t) : "?";
         std::string err = to_std_string(T, -1);
         if (g_api.stdout_printf) {
-            g_api.stdout_printf(3, "[Alterror] %s runtime error: %s", name, err.c_str());
+            g_api.stdout_printf(3, "[Alterror] %s runtime error (rc=%d type=%s): %s",
+                                name, rc, tname ? tname : "?", err.c_str());
         }
     }
     g_api.settop(L_vm, saved_top);

@@ -192,6 +192,7 @@ void execute_on_vm(uintptr_t base, lua_State* L_vm, const PendingScript& job) {
 
     set_thread_identity(T, rbx::offsets::identity::executor_level,
                         rbx::offsets::identity::executor_caps);
+    apply_executor_thread_env(base, T);
 
     const int load_rc = load_luau_bytecode(base, T, job.chunk_name.c_str(), bytecode.data(), bytecode.size());
     if (load_rc != 0) {

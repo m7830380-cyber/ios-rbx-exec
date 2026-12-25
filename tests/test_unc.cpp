@@ -450,24 +450,32 @@ int l_hookfunction(lua_State* L) {
         clone_closure_to_stack(L, 1, "orig");
     }
 
-    if (old_cl->isC && new_cl->isC && new_cl->nupvalues <= old_cl->nupvalues) {
-        old_cl->nupvalues = new_cl->nupvalues;
+    const uint8_t old_nup = old_cl->nupvalues;
+    const uint8_t new_nup = new_cl->nupvalues;
+
+    if (old_cl->isC && new_cl->isC && new_nup <= old_nup) {
         old_cl->c.f = new_cl->c.f;
         old_cl->c.cont = new_cl->c.cont;
-        for (int i = 1; i <= new_cl->nupvalues; ++i) {
-            lua_getupvalue(L, 2, i);
+        for (int i = 1; i <= new_nup; ++i) {
+            if (!lua_getupvalue(L, 2, i)) lua_pushnil(L);
             lua_setupvalue(L, 1, i);
         }
-    } else if (!old_cl->isC && !new_cl->isC && new_cl->nupvalues <= old_cl->nupvalues) {
+        for (int i = new_nup + 1; i <= old_nup; ++i) {
+            lua_pushnil(L);
+            lua_setupvalue(L, 1, i);
+        }
+    } else if (!old_cl->isC && !new_cl->isC && new_nup <= old_nup) {
         old_cl->stacksize = new_cl->stacksize;
-        old_cl->nupvalues = new_cl->nupvalues;
         old_cl->env = new_cl->env;
         old_cl->l.p = new_cl->l.p;
         luaC_objbarrier(L, old_cl, new_cl->env);
         luaC_objbarrier(L, old_cl, new_cl->l.p);
-        for (int i = 0; i < new_cl->nupvalues; ++i) {
+        for (int i = 0; i < new_nup; ++i) {
             setobj2n(L, &old_cl->l.uprefs[i], &new_cl->l.uprefs[i]);
             luaC_barrier(L, old_cl, &old_cl->l.uprefs[i]);
+        }
+        for (int i = new_nup; i < old_nup; ++i) {
+            setnilvalue(&old_cl->l.uprefs[i]);
         }
     } else {
         lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
@@ -477,9 +485,12 @@ int l_hookfunction(lua_State* L) {
         lua_pop(L, 1);
 
         if (old_cl->isC) {
-            old_cl->nupvalues = 0;
             old_cl->c.cont = nullptr;
             old_cl->c.f = hook_c_trampoline;
+            for (int i = 1; i <= old_nup; ++i) {
+                lua_pushnil(L);
+                lua_setupvalue(L, 1, i);
+            }
         } else {
             std::string err;
             if (compile_and_load(L, alterror::kHookThunkLua, "@hook_thunk", err)) {
@@ -487,11 +498,13 @@ int l_hookfunction(lua_State* L) {
                 if (lua_pcall(L, 0, 1, 0) == 0 && lua_isfunction(L, -1)) {
                     const Closure* thunk = static_cast<const Closure*>(lua_topointer(L, -1));
                     old_cl->stacksize = thunk->stacksize;
-                    old_cl->nupvalues = 0;
                     old_cl->env = thunk->env;
                     old_cl->l.p = thunk->l.p;
                     luaC_objbarrier(L, old_cl, thunk->env);
                     luaC_objbarrier(L, old_cl, thunk->l.p);
+                    for (int i = 0; i < old_nup; ++i) {
+                        setnilvalue(&old_cl->l.uprefs[i]);
+                    }
                 }
                 lua_pop(L, 1);
             }
@@ -1398,32 +1411,38 @@ int main(int argc, char** argv) {
 
     lua_rawsetfield(L, LUA_REGISTRYINDEX, kRegGenv);
 
+    lua_State* exec_L = lua_newthread(L);
+    const int exec_ref = lua_ref(L, -1);
+    lua_pop(L, 1);
+    lua_rawgetfield(exec_L, LUA_REGISTRYINDEX, kRegGenv);
+    lua_replace(exec_L, LUA_GLOBALSINDEX);
+
     // Run init chunks
     for (const auto& [name, code] : std::vector<std::pair<std::string, std::string>>{
              {"@alterror_init_http", alterror::kInitHttpHookLua},
              {"@alterror_init_core", alterror::kInitLua},
          }) {
         std::string err;
-        if (!compile_and_load(L, code, name, err)) {
+        if (!compile_and_load(exec_L, code, name, err)) {
             std::cerr << "[FAIL] " << name << " load error: " << err << "\n";
             return 1;
         }
-        apply_env(L);
-        if (lua_pcall(L, 0, 0, 0) != 0) {
-            std::cerr << "[FAIL] " << name << " runtime error: " << lua_tostring(L, -1) << "\n";
+        apply_env(exec_L);
+        if (lua_pcall(exec_L, 0, 0, 0) != 0) {
+            std::cerr << "[FAIL] " << name << " runtime error: " << lua_tostring(exec_L, -1) << "\n";
             return 1;
         }
     }
 
     // Run UNCCheckEnv.lua
     std::string err;
-    if (!compile_and_load(L, unc_source, "@UNCCheckEnv", err)) {
+    if (!compile_and_load(exec_L, unc_source, "@UNCCheckEnv", err)) {
         std::cerr << "[FAIL] UNCCheckEnv load error: " << err << "\n";
         return 1;
     }
-    apply_env(L);
-    if (lua_pcall(L, 0, 0, 0) != 0) {
-        std::cerr << "[FAIL] UNCCheckEnv runtime error: " << lua_tostring(L, -1) << "\n";
+    apply_env(exec_L);
+    if (lua_pcall(exec_L, 0, 0, 0) != 0) {
+        std::cerr << "[FAIL] UNCCheckEnv runtime error: " << lua_tostring(exec_L, -1) << "\n";
         return 1;
     }
 
@@ -1431,12 +1450,12 @@ int main(int argc, char** argv) {
     for (int iter = 0; iter < 500 && !g_task_queue.empty(); ++iter) {
         const TaskItem item = g_task_queue.front();
         g_task_queue.pop_front();
-        lua_getref(L, item.ref);
-        lua_State* co = lua_tothread(L, -1);
-        lua_pop(L, 1);
+        lua_getref(exec_L, item.ref);
+        lua_State* co = lua_tothread(exec_L, -1);
+        lua_pop(exec_L, 1);
         if (co && (lua_status(co) == LUA_YIELD || (lua_status(co) == 0 && lua_gettop(co) > 0))) {
             const int nargs = (lua_status(co) == LUA_YIELD) ? 0 : item.nargs;
-            const int rc = lua_resume(co, L, nargs);
+            const int rc = lua_resume(co, exec_L, nargs);
             if (rc == LUA_YIELD) {
                 g_task_queue.push_back({item.ref, 0});
                 continue;
@@ -1446,8 +1465,9 @@ int main(int argc, char** argv) {
                 std::cerr << "[co error] " << (e ? e : "?") << "\n";
             }
         }
-        lua_unref(L, item.ref);
+        lua_unref(exec_L, item.ref);
     }
+    lua_unref(L, exec_ref);
 
     // Assert every supported Alterror UNC function passed cleanly without failure
     static const char* kMustPass[] = {

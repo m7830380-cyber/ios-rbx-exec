@@ -613,7 +613,6 @@ int l_hookfunction(lua_State* L) {
     const uint8_t new_nup = new_cl[rbx_struct::cl_nupvalues];
 
     if (old_is_c && new_is_c && new_nup <= old_nup) {
-        old_cl[rbx_struct::cl_nupvalues] = new_nup;
         *reinterpret_cast<uintptr_t*>(old_cl + rbx_struct::cl_c_cont) =
             *reinterpret_cast<const uintptr_t*>(new_cl + rbx_struct::cl_c_cont);
         *reinterpret_cast<uintptr_t*>(old_cl + rbx_struct::cl_c_f) =
@@ -622,11 +621,14 @@ int l_hookfunction(lua_State* L) {
             if (!g_api.getupvalue(L, 2, i)) g_api.pushnil(L);
             g_api.setupvalue(L, 1, i);
         }
+        for (int i = new_nup + 1; i <= old_nup; ++i) {
+            g_api.pushnil(L);
+            g_api.setupvalue(L, 1, i);
+        }
     } else if (!old_is_c && !new_is_c && new_nup <= old_nup) {
         void* new_env = *reinterpret_cast<void* const*>(new_cl + rbx_struct::cl_env);
         void* new_proto = *reinterpret_cast<void* const*>(new_cl + rbx_struct::cl_l_p);
         old_cl[rbx_struct::cl_stacksize] = new_cl[rbx_struct::cl_stacksize];
-        old_cl[rbx_struct::cl_nupvalues] = new_nup;
         *reinterpret_cast<void**>(old_cl + rbx_struct::cl_env) = new_env;
         *reinterpret_cast<void**>(old_cl + rbx_struct::cl_l_p) = new_proto;
         gc_barrier(L, old_cl, new_env);
@@ -640,6 +642,10 @@ int l_hookfunction(lua_State* L) {
                 gc_barrier(L, old_cl, *reinterpret_cast<void* const*>(src));
             }
         }
+        for (uint8_t i = new_nup; i < old_nup; ++i) {
+            uint8_t* dst = old_cl + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size;
+            *reinterpret_cast<int32_t*>(dst + rbx_struct::tvalue_tt_off) = LUA_TNIL;
+        }
     } else {
         // Fallback trampoline via registry hook table when upvalues exceed old capacity or C/Lua kinds differ
         g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
@@ -651,9 +657,12 @@ int l_hookfunction(lua_State* L) {
         pop(L, 1);
 
         if (old_is_c) {
-            old_cl[rbx_struct::cl_nupvalues] = 0;
             *reinterpret_cast<uintptr_t*>(old_cl + rbx_struct::cl_c_cont) = 0;
             *reinterpret_cast<lua_CFunction*>(old_cl + rbx_struct::cl_c_f) = hook_c_trampoline;
+            for (int i = 1; i <= old_nup; ++i) {
+                g_api.pushnil(L);
+                g_api.setupvalue(L, 1, i);
+            }
         } else {
             std::string bc;
             if (compile_luau(kHookThunkLua, bc) &&
@@ -665,11 +674,14 @@ int l_hookfunction(lua_State* L) {
                         void* genv_tbl = *reinterpret_cast<void* const*>(thunk + rbx_struct::cl_env);
                         void* thunk_proto = *reinterpret_cast<void* const*>(thunk + rbx_struct::cl_l_p);
                         old_cl[rbx_struct::cl_stacksize] = thunk[rbx_struct::cl_stacksize];
-                        old_cl[rbx_struct::cl_nupvalues] = 0;
                         *reinterpret_cast<void**>(old_cl + rbx_struct::cl_env) = genv_tbl;
                         *reinterpret_cast<void**>(old_cl + rbx_struct::cl_l_p) = thunk_proto;
                         gc_barrier(L, old_cl, genv_tbl);
                         gc_barrier(L, old_cl, thunk_proto);
+                        for (uint8_t i = 0; i < old_nup; ++i) {
+                            uint8_t* dst = old_cl + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size;
+                            *reinterpret_cast<int32_t*>(dst + rbx_struct::tvalue_tt_off) = LUA_TNIL;
+                        }
                     }
                 }
                 pop(L, 1);
@@ -1774,6 +1786,7 @@ void run_lua_chunk(lua_State* L_vm, const char* name, const char* source) {
             rbx::offsets::identity::executor_caps;
     }
 
+    apply_executor_thread_env(g_api.base, T);
     if (load_luau_bytecode(g_api.base, T, name, bc.data(), bc.size()) != 0) {
         std::string err = to_std_string(T, -1);
         if (g_api.stdout_printf) {
@@ -1932,6 +1945,17 @@ void apply_executor_env(uintptr_t base, void* L_thread) {
     g_api.rawgetfield(L_thread, LUA_REGISTRYINDEX, kRegGenv);
     if (g_api.type(L_thread, -1) == LUA_TTABLE) {
         g_api.setfenv(L_thread, -2);
+    } else {
+        pop(L_thread, 1);
+    }
+}
+
+void apply_executor_thread_env(uintptr_t base, void* L_thread) {
+    if (!base || !L_thread) return;
+    init_api(base);
+    g_api.rawgetfield(L_thread, LUA_REGISTRYINDEX, kRegGenv);
+    if (g_api.type(L_thread, -1) == LUA_TTABLE) {
+        g_api.replace(L_thread, LUA_GLOBALSINDEX);
     } else {
         pop(L_thread, 1);
     }

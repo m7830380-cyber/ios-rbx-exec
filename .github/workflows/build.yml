@@ -1,0 +1,39 @@
+name: Build iOS Dylib
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ios-dylib
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.actor == github.repository_owner
+    runs-on: macos-15
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Build arm64 iOS dylib
+        run: |
+          make
+          ldid -S build/librbxexec.dylib
+          file build/librbxexec.dylib
+          otool -L build/librbxexec.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: librbxexec-ios-arm64
+          path: build/librbxexec.dylib
+          if-no-files-found: error

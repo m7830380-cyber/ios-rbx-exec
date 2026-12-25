@@ -127,6 +127,10 @@ namespace luau {
     inline constexpr uintptr_t lua_concat      = 0x18b315c;
     inline constexpr uintptr_t lua_newudatatag = 0x18b3270;
     inline constexpr uintptr_t lua_resume      = 0x18bf16c;
+    inline constexpr uintptr_t luaF_newproto   = 0x18bfa9c;
+    inline constexpr uintptr_t luaF_newLclosure= 0x18bfe38;
+    inline constexpr uintptr_t luaS_newlstr    = 0x18c999c;
+    inline constexpr uintptr_t read_proto      = 0x18d3788;
 
     inline constexpr uintptr_t task_defer      = 0x23f51c4; // int task.defer(lua_State*)
     inline constexpr uintptr_t task_spawn      = 0x23f5664; // int task.spawn(lua_State*)

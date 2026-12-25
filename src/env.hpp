@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace alterror {
@@ -9,5 +10,8 @@ void install_executor_env(uintptr_t base, void* L_vm);
 
 // Applies getgenv() as the environment (fenv) of the closure at stack top (-1) on L_thread.
 void apply_executor_env(uintptr_t base, void* L_thread);
+
+// Loads compiled Luau bytecode (with Roblox wire opcodes) onto L, bypassing the 280-byte signature gate.
+int load_luau_bytecode(uintptr_t base, void* L, const char* chunk, const char* data, size_t size);
 
 } // namespace alterror

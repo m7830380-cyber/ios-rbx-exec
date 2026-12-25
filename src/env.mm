@@ -101,6 +101,10 @@ struct Api {
     int         (*next)(lua_State*, int) = nullptr;
     void*       (*newuserdatatagged)(lua_State*, size_t, int) = nullptr;
     int         (*luau_load)(lua_State*, const char*, const char*, size_t, int) = nullptr;
+    void*       (*newproto)(lua_State*) = nullptr;
+    void*       (*newlclosure)(lua_State*, int, void*, void*) = nullptr;
+    void*       (*newlstr)(lua_State*, const char*, size_t) = nullptr;
+    void        (*read_proto)(lua_State*, void*, int, int, const void*, const void*, const void*, int, const char*, size_t, size_t*) = nullptr;
     void        (*stdout_printf)(int, const char*, ...) = nullptr;
 };
 
@@ -169,6 +173,10 @@ void init_api(uintptr_t base) {
     g_api.next              = resolve<decltype(g_api.next)>(base, rbx::offsets::luau::lua_next);
     g_api.newuserdatatagged = resolve<decltype(g_api.newuserdatatagged)>(base, rbx::offsets::luau::lua_newudatatag);
     g_api.luau_load         = resolve<decltype(g_api.luau_load)>(base, rbx::offsets::luau::load);
+    g_api.newproto          = resolve<decltype(g_api.newproto)>(base, rbx::offsets::luau::luaF_newproto);
+    g_api.newlclosure       = resolve<decltype(g_api.newlclosure)>(base, rbx::offsets::luau::luaF_newLclosure);
+    g_api.newlstr           = resolve<decltype(g_api.newlstr)>(base, rbx::offsets::luau::luaS_newlstr);
+    g_api.read_proto        = resolve<decltype(g_api.read_proto)>(base, rbx::offsets::luau::read_proto);
     g_api.stdout_printf     = resolve<decltype(g_api.stdout_printf)>(base, rbx::offsets::luau::stdout_printf);
 }
 
@@ -276,7 +284,7 @@ int l_loadstring(lua_State* L) {
         return 2;
     }
 
-    const int rc = g_api.luau_load(L, chunk.c_str(), bc.data(), bc.size(), 0);
+    const int rc = load_luau_bytecode(g_api.base, L, chunk.c_str(), bc.data(), bc.size());
     if (rc != 0) {
         const std::string err = to_std_string(L, -1);
         pop(L, 1);
@@ -871,7 +879,7 @@ int l_loadfile(lua_State* L) {
             return 2;
         }
         std::string chunk = "@" + path;
-        if (g_api.luau_load(L, chunk.c_str(), bc.data(), bc.size(), 0) != 0) {
+        if (load_luau_bytecode(g_api.base, L, chunk.c_str(), bc.data(), bc.size()) != 0) {
             std::string err = to_std_string(L, -1);
             pop(L, 1);
             g_api.pushnil(L);
@@ -1560,7 +1568,7 @@ void run_lua_chunk(lua_State* L_vm, const char* name, const char* source) {
             rbx::offsets::identity::executor_caps;
     }
 
-    if (g_api.luau_load(T, name, bc.data(), bc.size(), 0) != 0) {
+    if (load_luau_bytecode(g_api.base, T, name, bc.data(), bc.size()) != 0) {
         std::string err = to_std_string(T, -1);
         if (g_api.stdout_printf) {
             const unsigned v = bc.size() >= 1 ? static_cast<uint8_t>(bc[0]) : 0;
@@ -1705,6 +1713,148 @@ void apply_executor_env(uintptr_t base, void* L_thread) {
     } else {
         pop(L_thread, 1);
     }
+}
+
+namespace {
+
+bool bc_read_varint(const char* data, size_t size, size_t& pos, uint32_t& out) noexcept {
+    uint32_t result = 0;
+    uint32_t shift = 0;
+    while (pos < size && shift < 35) {
+        const uint8_t b = static_cast<uint8_t>(data[pos++]);
+        result |= static_cast<uint32_t>(b & 0x7fu) << shift;
+        if ((b & 0x80u) == 0) {
+            out = result;
+            return true;
+        }
+        shift += 7;
+    }
+    return false;
+}
+
+struct TempBuffer {
+    lua_State* L = nullptr;
+    void** data = nullptr;
+    size_t count = 0;
+};
+
+} // namespace
+
+int load_luau_bytecode(uintptr_t base, void* L, const char* chunk, const char* data, size_t size) {
+    if (!base || !L || !data || size < 2) return 1;
+    init_api(base);
+
+    // Fast path: small chunks (<280 bytes) pass Roblox's stock luau_load directly.
+    if (size < 280) {
+        return g_api.luau_load(L, chunk, data, size, 0);
+    }
+
+    size_t pos = 0;
+    const uint8_t version = static_cast<uint8_t>(data[pos++]);
+    if (version == 0) {
+        g_api.pushlstring(L, data + 1, size - 1);
+        return 1;
+    }
+    if (version < 3 || version > 14) {
+        g_api.pushstring(L, "bytecode version mismatch");
+        return 1;
+    }
+
+    uint8_t types_version = 0;
+    if (version >= 4) {
+        if (pos >= size) {
+            g_api.pushstring(L, "bytecode corrupted");
+            return 1;
+        }
+        types_version = static_cast<uint8_t>(data[pos++]);
+        if (types_version < 1 || types_version > 3) {
+            g_api.pushstring(L, "bytecode type version mismatch");
+            return 1;
+        }
+    }
+
+    const char* source_name = chunk ? chunk : "=alterror";
+    void* source_str = g_api.newlstr(L, source_name, std::strlen(source_name));
+
+    uint32_t string_count = 0;
+    if (!bc_read_varint(data, size, pos, string_count)) {
+        g_api.pushstring(L, "bytecode corrupted");
+        return 1;
+    }
+
+    std::vector<void*> strings_vec(string_count, nullptr);
+    for (uint32_t i = 0; i < string_count; ++i) {
+        uint32_t len = 0;
+        if (!bc_read_varint(data, size, pos, len) || len > size - pos) {
+            g_api.pushstring(L, "bytecode corrupted");
+            return 1;
+        }
+        strings_vec[i] = g_api.newlstr(L, data + pos, len);
+        pos += len;
+    }
+
+    uint8_t userdata_remap[32]{};
+    if (types_version == 3) {
+        while (pos < size) {
+            const uint8_t idx = static_cast<uint8_t>(data[pos++]);
+            if (idx == 0) break;
+            uint32_t name_ref = 0;
+            if (!bc_read_varint(data, size, pos, name_ref)) {
+                g_api.pushstring(L, "bytecode corrupted");
+                return 1;
+            }
+        }
+    }
+
+    uint32_t proto_count = 0;
+    if (!bc_read_varint(data, size, pos, proto_count) || proto_count == 0) {
+        g_api.pushstring(L, "bytecode corrupted");
+        return 1;
+    }
+
+    std::vector<void*> protos_vec(proto_count, nullptr);
+    TempBuffer strings_tb{L, strings_vec.data(), strings_vec.size()};
+    TempBuffer protos_tb{L, protos_vec.data(), protos_vec.size()};
+
+    for (uint32_t p = 0; p < proto_count; ++p) {
+        uint32_t proto_size = 0;
+        size_t proto_end = 0;
+        if (version >= 12) {
+            if (!bc_read_varint(data, size, pos, proto_size) || proto_size > size - pos) {
+                g_api.pushstring(L, "bytecode corrupted");
+                return 1;
+            }
+            proto_end = pos + proto_size;
+        }
+
+        void* proto = g_api.newproto(L);
+        *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(proto) + 8) = source_str;
+        *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(proto) + 0x98) = p;
+        protos_vec[p] = proto;
+
+        g_api.read_proto(L, proto, version, types_version,
+                         &strings_tb, &protos_tb, userdata_remap, 0,
+                         data, size, &pos);
+
+        if (version >= 12) {
+            pos = proto_end;
+        }
+    }
+
+    uint32_t main_id = 0;
+    if (!bc_read_varint(data, size, pos, main_id) || main_id >= proto_count) {
+        g_api.pushstring(L, "bytecode corrupted");
+        return 1;
+    }
+
+    void* env_tbl = const_cast<void*>(g_api.topointer(L, LUA_GLOBALSINDEX));
+    void* cl = g_api.newlclosure(L, 0, env_tbl, protos_vec[main_id]);
+
+    uint8_t* top = *reinterpret_cast<uint8_t**>(reinterpret_cast<uintptr_t>(L) + 0x18);
+    *reinterpret_cast<void**>(top) = cl;
+    *reinterpret_cast<int32_t*>(top + 12) = LUA_TFUNCTION;
+    *reinterpret_cast<uint8_t**>(reinterpret_cast<uintptr_t>(L) + 0x18) = top + 16;
+    return 0;
 }
 
 } // namespace alterror

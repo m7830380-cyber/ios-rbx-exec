@@ -25,7 +25,7 @@ jobs:
         run: brew install ldid
 
       - name: Checkout upstream Luau compiler
-        run: git clone --depth 1 https://github.com/luau-lang/luau.git vendor/luau
+        run: git clone --depth 1 --branch 0.750 https://github.com/luau-lang/luau.git vendor/luau
 
       - name: Build arm64 iOS dylib
         run: |

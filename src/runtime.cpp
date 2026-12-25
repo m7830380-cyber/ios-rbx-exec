@@ -180,7 +180,6 @@ void execute_on_vm(uintptr_t base, lua_State* L_vm, const PendingScript& job) {
     auto* p_settop      = fn_at<lua_settop_fn>(base, rbx::offsets::luau::lua_settop);
     auto* p_newthread   = fn_at<lua_newthread_fn>(base, rbx::offsets::luau::lua_newthread);
     auto* p_tolstring   = fn_at<lua_tolstring_fn>(base, rbx::offsets::luau::lua_tolstring);
-    auto* p_luau_load   = fn_at<luau_load_fn>(base, rbx::offsets::luau::load);
     auto* p_task_defer  = fn_at<task_defer_fn>(base, rbx::offsets::luau::task_defer);
 
     const int saved_top = p_gettop(L_vm);
@@ -194,7 +193,7 @@ void execute_on_vm(uintptr_t base, lua_State* L_vm, const PendingScript& job) {
     set_thread_identity(T, rbx::offsets::identity::executor_level,
                         rbx::offsets::identity::executor_caps);
 
-    const int load_rc = p_luau_load(T, job.chunk_name.c_str(), bytecode.data(), bytecode.size(), 0);
+    const int load_rc = load_luau_bytecode(base, T, job.chunk_name.c_str(), bytecode.data(), bytecode.size());
     if (load_rc != 0) {
         const char* err = p_tolstring(T, -1, nullptr);
         std::string msg = "[Alterror] luau_load error (" + job.chunk_name + "): " +

@@ -63,6 +63,12 @@ static_assert(sizeof(ScriptContextResult) == 64);
 std::atomic<uintptr_t> g_base{0};
 std::atomic<bool>      g_attached{false};
 std::atomic<void*>     g_hooked_job{nullptr};
+std::atomic<uint64_t>  g_step_count{0};
+std::atomic<uintptr_t> g_last_sc{0};
+std::atomic<uintptr_t> g_last_ctrl{0};
+std::atomic<long>      g_last_owners{-999};
+std::atomic<uintptr_t> g_last_l0{0};
+std::atomic<uintptr_t> g_last_l1{0};
 whsj_step_fn           g_orig_whsj_step = nullptr;
 uintptr_t              g_custom_vtable[16]{};
 std::once_flag         g_vtable_init_once;
@@ -205,18 +211,22 @@ void* resolve_script_context(uintptr_t /*base*/, void* job) noexcept {
     const auto job_addr = reinterpret_cast<uintptr_t>(job);
     void* sc = *reinterpret_cast<void* const*>(job_addr + rbx::offsets::whsj::datamodel_sp);
     void* ctrl = *reinterpret_cast<void* const*>(job_addr + rbx::offsets::whsj::datamodel_sp + 8);
+    g_last_sc.store(reinterpret_cast<uintptr_t>(sc), std::memory_order_relaxed);
+    g_last_ctrl.store(reinterpret_cast<uintptr_t>(ctrl), std::memory_order_relaxed);
     if (!sc || !ctrl) return nullptr;
 
     // libc++ __shared_weak_count::__shared_owners_ at +0x8 is >= 0 while at least one shared_ptr owns it.
     const long owners = __atomic_load_n(
         reinterpret_cast<const long*>(reinterpret_cast<uintptr_t>(ctrl) + 8),
         __ATOMIC_ACQUIRE);
+    g_last_owners.store(owners, std::memory_order_relaxed);
     if (owners < 0) return nullptr;
 
     return sc;
 }
 
 int hooked_whsj_step(void* job, void* stats) {
+    g_step_count.fetch_add(1, std::memory_order_relaxed);
     const int rc = g_orig_whsj_step ? g_orig_whsj_step(job, stats) : 1;
 
     const uintptr_t base = g_base.load(std::memory_order_acquire);
@@ -227,6 +237,10 @@ int hooked_whsj_step(void* job, void* stats) {
 
     const uintptr_t gs0 = reinterpret_cast<uintptr_t>(sc) + rbx::offsets::script_context::gs_base;
     const uintptr_t l_addr = rbx::offsets::deobfuscate_lua_state(gs0);
+    const uintptr_t l1_addr = rbx::offsets::deobfuscate_lua_state(
+        gs0 + rbx::offsets::script_context::gs_stride);
+    g_last_l0.store(l_addr, std::memory_order_relaxed);
+    g_last_l1.store(l1_addr, std::memory_order_relaxed);
     if (l_addr < 0x100000000ULL || l_addr >= 0x10000000000ULL || (l_addr & 0x7ULL) != 0) {
         return rc;
     }
@@ -431,8 +445,17 @@ void http_server_loop() {
             }
         } else if (head.rfind("GET /status", 0) == 0) {
             std::ostringstream oss;
-            oss << "{\"name\":\"Alterror\",\"version\":\"2.750.2040\",\"attached\":"
-                << (g_attached.load(std::memory_order_acquire) ? "true" : "false") << "}";
+            oss << std::hex
+                << "{\"name\":\"Alterror\",\"version\":\"2.750.2040\",\"attached\":"
+                << (g_attached.load(std::memory_order_acquire) ? "true" : "false")
+                << ",\"steps\":" << std::dec << g_step_count.load(std::memory_order_relaxed)
+                << ",\"job\":\"0x" << std::hex << reinterpret_cast<uintptr_t>(g_hooked_job.load(std::memory_order_relaxed)) << "\""
+                << ",\"sc\":\"0x" << g_last_sc.load(std::memory_order_relaxed) << "\""
+                << ",\"ctrl\":\"0x" << g_last_ctrl.load(std::memory_order_relaxed) << "\""
+                << ",\"owners\":" << std::dec << g_last_owners.load(std::memory_order_relaxed)
+                << ",\"l0\":\"0x" << std::hex << g_last_l0.load(std::memory_order_relaxed) << "\""
+                << ",\"l1\":\"0x" << g_last_l1.load(std::memory_order_relaxed) << "\""
+                << "}";
             send_http_response(client, 200, "application/json", oss.str());
         } else {
             static const char kHtml[] =

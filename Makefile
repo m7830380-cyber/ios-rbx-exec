@@ -25,7 +25,7 @@ LUAU_FLAGS := -std=c++17 -O2 -w -arch arm64 \
 LDFLAGS   := -dynamiclib -arch arm64 -isysroot $(SDK) \
              -miphoneos-version-min=15.0 \
              -install_name @rpath/libalterror.dylib \
-             -framework Foundation -framework UIKit -framework QuartzCore
+             -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics
 
 .PHONY: all clean
 

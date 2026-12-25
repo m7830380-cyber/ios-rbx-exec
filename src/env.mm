@@ -48,6 +48,7 @@ constexpr const char* kRegClosures = "__alterror_closures";
 struct Api {
     uintptr_t base = 0;
 
+    lua_State*  (*newthread)(lua_State*) = nullptr;
     int         (*gettop)(lua_State*) = nullptr;
     void        (*settop)(lua_State*, int) = nullptr;
     void        (*remove)(lua_State*, int) = nullptr;
@@ -115,6 +116,7 @@ T resolve(uintptr_t base, uintptr_t off) {
 void init_api(uintptr_t base) {
     if (g_api.base == base && g_api.gettop != nullptr) return;
     g_api.base              = base;
+    g_api.newthread         = resolve<decltype(g_api.newthread)>(base, rbx::offsets::luau::lua_newthread);
     g_api.gettop            = resolve<decltype(g_api.gettop)>(base, rbx::offsets::luau::lua_gettop);
     g_api.settop            = resolve<decltype(g_api.settop)>(base, rbx::offsets::luau::lua_settop);
     g_api.remove            = resolve<decltype(g_api.remove)>(base, rbx::offsets::luau::lua_remove);
@@ -1493,75 +1495,95 @@ genv.WebSocket = {
         error("WebSocket not connected: " .. tostring(url))
     end,
 }
+)LUA";
 
--- Hook game.__namecall and game.__index for HttpGet / HttpPost / GetObjects
-do
-    local mt = getrawmetatable(game)
-    if type(mt) == "table" then
-        setreadonly(mt, false)
-        local orig_namecall = mt.__namecall
-        local orig_index = mt.__index
+const char kInitHttpHookLua[] = R"LUA(
+local mt = getrawmetatable(game)
+if type(mt) == "table" then
+    setreadonly(mt, false)
+    local orig_namecall = mt.__namecall
+    local orig_index = mt.__index
 
-        mt.__namecall = newcclosure(function(self, ...)
-            if self == game and checkcaller() then
-                local method = getnamecallmethod()
-                if method == "HttpGet" or method == "HttpGetAsync" then
-                    return __alterror_httpget(...)
-                elseif method == "HttpPost" or method == "HttpPostAsync" then
-                    return __alterror_httppost(...)
-                elseif method == "GetObjects" then
-                    local id = ...
-                    return { game:GetService("InsertService"):LoadLocalAsset(id) }
-                end
+    mt.__namecall = newcclosure(function(self, ...)
+        if self == game and checkcaller() then
+            local method = getnamecallmethod()
+            if method == "HttpGet" or method == "HttpGetAsync" then
+                return __alterror_httpget(...)
+            elseif method == "HttpPost" or method == "HttpPostAsync" then
+                return __alterror_httppost(...)
+            elseif method == "GetObjects" then
+                local id = ...
+                return { game:GetService("InsertService"):LoadLocalAsset(id) }
             end
-            return orig_namecall(self, ...)
-        end)
+        end
+        return orig_namecall(self, ...)
+    end)
 
-        mt.__index = newcclosure(function(self, key)
-            if self == game and checkcaller() then
-                if key == "HttpGet" or key == "HttpGetAsync" then
-                    return function(_, ...) return __alterror_httpget(...) end
-                elseif key == "HttpPost" or key == "HttpPostAsync" then
-                    return function(_, ...) return __alterror_httppost(...) end
-                elseif key == "GetObjects" then
-                    return function(_, id) return { game:GetService("InsertService"):LoadLocalAsset(id) } end
-                end
+    mt.__index = newcclosure(function(self, key)
+        if self == game and checkcaller() then
+            if key == "HttpGet" or key == "HttpGetAsync" then
+                return function(_, ...) return __alterror_httpget(...) end
+            elseif key == "HttpPost" or key == "HttpPostAsync" then
+                return function(_, ...) return __alterror_httppost(...) end
+            elseif key == "GetObjects" then
+                return function(_, id) return { game:GetService("InsertService"):LoadLocalAsset(id) } end
             end
-            return orig_index(self, key)
-        end)
+        end
+        return orig_index(self, key)
+    end)
 
-        setreadonly(mt, true)
-    end
+    setreadonly(mt, true)
 end
 )LUA";
 
-void run_init_lua(lua_State* L_vm) {
+void run_lua_chunk(lua_State* L_vm, const char* name, const char* source) {
     std::string bc;
-    if (!compile_luau(kInitLua, bc)) {
+    if (!compile_luau(source, bc)) {
         if (g_api.stdout_printf) {
-            g_api.stdout_printf(3, "[Alterror] Init Lua compile error: %s", bc.c_str());
+            g_api.stdout_printf(3, "[Alterror] %s compile error: %s", name, bc.c_str());
         }
         return;
     }
-    if (g_api.luau_load(L_vm, "@alterror_env_init", bc.data(), bc.size(), 0) != 0) {
-        std::string err = to_std_string(L_vm, -1);
-        pop(L_vm, 1);
+
+    const int saved_top = g_api.gettop(L_vm);
+    lua_State* T = g_api.newthread(L_vm);
+    if (!T) {
+        g_api.settop(L_vm, saved_top);
+        return;
+    }
+    const uintptr_t es = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(T) + rbx::offsets::extraspace::lua_state_off);
+    if (es) {
+        *reinterpret_cast<int32_t*>(es + rbx::offsets::extraspace::identity) =
+            static_cast<int32_t>(rbx::offsets::identity::executor_level);
+        *reinterpret_cast<uint64_t*>(es + rbx::offsets::extraspace::capabilities) =
+            rbx::offsets::identity::executor_caps;
+    }
+
+    if (g_api.luau_load(T, name, bc.data(), bc.size(), 0) != 0) {
+        std::string err = to_std_string(T, -1);
         if (g_api.stdout_printf) {
             const unsigned v = bc.size() >= 1 ? static_cast<uint8_t>(bc[0]) : 0;
             const unsigned tv = bc.size() >= 2 ? static_cast<uint8_t>(bc[1]) : 0;
-            g_api.stdout_printf(3, "[Alterror] Init Lua load error (v=%u tv=%u len=%zu): %s",
-                                v, tv, bc.size(), err.c_str());
+            g_api.stdout_printf(3, "[Alterror] %s load error (v=%u tv=%u len=%zu): %s",
+                                name, v, tv, bc.size(), err.c_str());
         }
+        g_api.settop(L_vm, saved_top);
         return;
     }
-    apply_executor_env(g_api.base, L_vm);
-    if (g_api.pcall(L_vm, 0, 0, 0) != 0) {
-        std::string err = to_std_string(L_vm, -1);
-        pop(L_vm, 1);
+    apply_executor_env(g_api.base, T);
+    if (g_api.pcall(T, 0, 0, 0) != 0) {
+        std::string err = to_std_string(T, -1);
         if (g_api.stdout_printf) {
-            g_api.stdout_printf(3, "[Alterror] Init Lua runtime error: %s", err.c_str());
+            g_api.stdout_printf(3, "[Alterror] %s runtime error: %s", name, err.c_str());
         }
     }
+    g_api.settop(L_vm, saved_top);
+}
+
+void run_init_lua(lua_State* L_vm) {
+    run_lua_chunk(L_vm, "@alterror_init_http", kInitHttpHookLua);
+    run_lua_chunk(L_vm, "@alterror_init_core", kInitLua);
 }
 
 } // namespace

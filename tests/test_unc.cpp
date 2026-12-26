@@ -1751,6 +1751,7 @@ void install_mock_roblox_env(lua_State* L) {
         Vector3 = { new = function(x, y, z) return { X = x or 0, Y = y or 0, Z = z or 0 } end }
         CFrame = { new = function(x, y, z) return { X = x or 0, Y = y or 0, Z = z or 0 } end }
         Color3 = { new = function(r, g, b) return { R = r or 0, G = g or 0, B = b or 0 } end }
+        Enum = { AssetFetchStatus = { Success = 1, Failure = 2, Loading = 0 } }
         UDim = { new = function(s, o) return { Scale = s or 0, Offset = o or 0 } end }
         UDim2 = { fromOffset = function(x, y) return { X = x, Y = y } end }
 
@@ -2184,17 +2185,19 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        int total_iters = 0;
         for (int iter = 0; iter < 50000 && !g_task_queue.empty(); ++iter) {
+            total_iters = iter + 1;
             // Stop once VyperiaUNCResults.complete becomes true
-            lua_rawgetfield(vL, LUA_REGISTRYINDEX, kRegGenv);
-            lua_getfield(vL, -1, "VyperiaUNCResults");
+            lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegGenv);
+            lua_getfield(L, -1, "VyperiaUNCResults");
             bool done_flag = false;
-            if (lua_istable(vL, -1)) {
-                lua_getfield(vL, -1, "complete");
-                done_flag = (lua_toboolean(vL, -1) != 0);
-                lua_pop(vL, 1);
+            if (lua_istable(L, -1)) {
+                lua_getfield(L, -1, "complete");
+                done_flag = (lua_toboolean(L, -1) != 0);
+                lua_pop(L, 1);
             }
-            lua_pop(vL, 2);
+            lua_pop(L, 2);
             if (done_flag && bg_alive) {
                 bg_alive = false;
             }
@@ -2208,24 +2211,32 @@ int main(int argc, char** argv) {
                 lua_unref(L, item.ref);
                 continue;
             }
-            lua_getref(vL, item.ref);
-            lua_State* co = lua_tothread(vL, -1);
-            lua_pop(vL, 1);
+            lua_getref(L, item.ref);
+            lua_State* co = lua_tothread(L, -1);
+            lua_pop(L, 1);
             if (co && (lua_status(co) == LUA_YIELD || (lua_status(co) == 0 && lua_gettop(co) > 0))) {
                 if (item.ref == bg_ref) g_thread_ids[co] = 2;
                 else if (g_thread_ids.find(co) == g_thread_ids.end()) g_thread_ids[co] = 8;
                 const int nargs = (lua_status(co) == LUA_YIELD) ? 0 : item.nargs;
-                const int rc = lua_resume(co, vL, nargs);
+                const int rc = lua_resume(co, L, nargs);
                 if (rc == LUA_YIELD) {
                     g_task_queue.push_back({item.ref, 0});
                     continue;
-                } else if (rc != 0) {
-                    const char* e = lua_tostring(co, -1);
-                    std::cerr << "[VyperiaUNC co err] " << (e ? e : "?") << "\n";
+                } else {
+                    if (rc != 0) {
+                        const char* e = lua_tostring(co, -1);
+                        std::cout << "[VyperiaUNC co err] co=" << co << " vL=" << vL
+                                  << " bgL=" << bgL << " err=" << (e ? e : "?") << "\n";
+                    } else if (co == vL || co == bgL) {
+                        std::cout << "[VyperiaUNC co done] co=" << (co == vL ? "vL" : "bgL")
+                                  << " iter=" << iter << "\n";
+                    }
                 }
             }
-            lua_unref(vL, item.ref);
+            lua_unref(L, item.ref);
         }
+        std::cout << "[VyperiaUNC loop] total_iters=" << total_iters
+                  << " remaining_q=" << g_task_queue.size() << "\n";
         // Print VyperiaUNCResults summary and fail if aborted or any PASS-eligible check failed
         lua_rawgetfield(vL, LUA_REGISTRYINDEX, kRegGenv);
         lua_getfield(vL, -1, "VyperiaUNCResults");

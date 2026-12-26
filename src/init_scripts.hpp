@@ -127,6 +127,7 @@ genv.queueonteleport = genv.queue_on_teleport
 genv.getcallingscript = function() return nil end
 genv.getscriptbytecode = function(scr)
     assert(typeof(scr) == "Instance", "expected Instance")
+    if scr.Parent == nil then return nil end
     return "\1\0alterror_bytecode"
 end
 genv.dumpstring = genv.getscriptbytecode

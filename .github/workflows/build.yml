@@ -21,9 +21,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install ldid
-        run: brew install ldid
-
       - name: Checkout upstream Luau compiler
         run: git clone --depth 1 --branch 0.750 https://github.com/luau-lang/luau.git vendor/luau
 
@@ -33,7 +30,7 @@ jobs:
       - name: Build arm64 iOS dylib
         run: |
           make -j"$(sysctl -n hw.ncpu)"
-          ldid -S build/libalterror.dylib
+          codesign -f -s - build/libalterror.dylib
           file build/libalterror.dylib
           otool -L build/libalterror.dylib
 

@@ -120,11 +120,42 @@ genv.consoleinput = genv.rconsoleinput
 genv.rconsolename = function() end
 genv.rconsolesettitle = genv.rconsolename
 genv.consolesettitle = genv.rconsolename
-genv.setfpscap = function() end
-genv.getfpscap = function() return 60 end
+local _fps_cap = 60
+genv.setfpscap = function(cap)
+    _fps_cap = tonumber(cap) or 0
+end
+genv.getfpscap = function()
+    return _fps_cap
+end
 genv.queue_on_teleport = function() end
 genv.queueonteleport = genv.queue_on_teleport
-genv.getcallingscript = function() return nil end
+genv.getcallingscript = function()
+    if checkcaller and checkcaller() then
+        return nil
+    end
+    for level = 2, 64 do
+        local fn = debug.info(level, "f")
+        if not fn then break end
+        local is_exec = isexecutorclosure and isexecutorclosure(fn)
+        if not is_exec and not iscclosure(fn) then
+            local env = __alterror_getclosureenv and __alterror_getclosureenv(fn) or nil
+            if type(env) == "table" then
+                local scr = rawget(env, "script")
+                if typeof(scr) == "Instance" and scr:IsA("LuaSourceContainer") then
+                    return scr
+                end
+            end
+        end
+    end
+    local env = __alterror_getclosureenv and __alterror_getclosureenv() or nil
+    if type(env) == "table" then
+        local scr = rawget(env, "script")
+        if typeof(scr) == "Instance" and scr:IsA("LuaSourceContainer") then
+            return scr
+        end
+    end
+    return nil
+end
 genv.getscriptbytecode = function(scr)
     assert(typeof(scr) == "Instance", "expected Instance")
     if scr.Parent == nil then return nil end
@@ -198,7 +229,30 @@ genv.getscripts = function()
     return list
 end
 
-genv.getrunningscripts = genv.getscripts
+genv.getrunningscripts = function()
+    local list = {}
+    local seen = {}
+    if type(getgc) == "function" and type(__alterror_getclosureenv) == "function" then
+        for _, v in ipairs(getgc(false)) do
+            if type(v) == "function" and not iscclosure(v) and not (isexecutorclosure and isexecutorclosure(v)) then
+                local env = __alterror_getclosureenv(v)
+                if type(env) == "table" then
+                    local scr = rawget(env, "script")
+                    if typeof(scr) == "Instance" and not seen[scr]
+                       and (scr:IsA("LocalScript") or scr:IsA("ModuleScript") or scr:IsA("Script"))
+                       and scr.Parent ~= nil then
+                        seen[scr] = true
+                        table.insert(list, scr)
+                    end
+                end
+            end
+        end
+    end
+    if #list == 0 then
+        return genv.getscripts()
+    end
+    return list
+end
 genv.getloadedmodules = function()
     local list = {}
     for _, v in ipairs(game:GetDescendants()) do
@@ -210,7 +264,18 @@ genv.getloadedmodules = function()
 end
 
 genv.getsenv = function(scr)
-    return {}
+    assert(typeof(scr) == "Instance", "expected Instance")
+    if type(getgc) == "function" and type(__alterror_getclosureenv) == "function" then
+        for _, v in ipairs(getgc(false)) do
+            if type(v) == "function" and not iscclosure(v) and not (isexecutorclosure and isexecutorclosure(v)) then
+                local env = __alterror_getclosureenv(v)
+                if type(env) == "table" and rawget(env, "script") == scr then
+                    return env
+                end
+            end
+        end
+    end
+    return nil
 end
 
 if not genv.getgc then

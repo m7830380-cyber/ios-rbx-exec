@@ -1305,6 +1305,24 @@ int l_debug_getsafeenv(lua_State* L) {
     return 1;
 }
 
+int l_getclosureenv(lua_State* L) {
+    void* env = nullptr;
+    if (g_api.gettop(L) >= 1 && g_api.type(L, 1) == LUA_TFUNCTION) {
+        const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+        if (cl && cl[rbx_struct::cl_isC] == 0) {
+            env = *reinterpret_cast<void* const*>(cl + rbx_struct::cl_env);
+        }
+    } else if (g_api.gettop(L) == 0 || g_api.type(L, 1) == LUA_TNIL) {
+        env = *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(L) + rbx_struct::state_gt);
+    }
+    if (env) {
+        push_gc_object(L, env, LUA_TTABLE);
+    } else {
+        g_api.pushnil(L);
+    }
+    return 1;
+}
+
 int l_getgc(lua_State* L) {
     const bool include_tables = (g_api.gettop(L) >= 1 && g_api.toboolean(L, 1) != 0);
     uint32_t mask = (1u << LUA_TFUNCTION);
@@ -2550,8 +2568,10 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     init_api(base);
 
     {
-        std::lock_guard<std::mutex> lk(g_env_mtx);
-        if (!g_initialized_vms.insert(L_vm).second) {
+        g_api.rawgetfield(L_vm, LUA_REGISTRYINDEX, kRegGenv);
+        const bool already = (g_api.type(L_vm, -1) == LUA_TTABLE);
+        pop(L_vm, 1);
+        if (already) {
             return;
         }
     }
@@ -2621,6 +2641,7 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "getinstances", l_getinstances);
     register_fn(L_vm, -1, "__alterror_debug_setsafeenv", l_debug_setsafeenv);
     register_fn(L_vm, -1, "__alterror_debug_getsafeenv", l_debug_getsafeenv);
+    register_fn(L_vm, -1, "__alterror_getclosureenv", l_getclosureenv);
 
     register_fn(L_vm, -1, "__alterror_debug_getupvalue", l_debug_getupvalue);
     register_fn(L_vm, -1, "__alterror_debug_setupvalue", l_debug_setupvalue);

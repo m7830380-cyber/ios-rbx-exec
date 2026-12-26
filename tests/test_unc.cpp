@@ -862,6 +862,24 @@ int l_debug_getsafeenv(lua_State* L) {
     return 1;
 }
 
+int l_getclosureenv(lua_State* L) {
+    LuaTable* env = nullptr;
+    if (lua_gettop(L) >= 1 && lua_isfunction(L, 1)) {
+        const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+        if (cl && !cl->isC) env = cl->env;
+    } else if (lua_gettop(L) == 0 || lua_isnil(L, 1)) {
+        env = L->gt;
+    }
+    if (env) {
+        luaC_threadbarrier(L);
+        sethvalue(L, L->top, env);
+        incr_top(L);
+    } else {
+        lua_pushnil(L);
+    }
+    return 1;
+}
+
 int l_debug_getupvalue(lua_State* L) {
     const int idx = luaL_checkinteger(L, 2);
     if (!lua_getupvalue(L, 1, idx)) lua_pushnil(L);
@@ -1485,11 +1503,81 @@ int l_lz4decompress(lua_State* L) {
 }
 
 int l_request(lua_State* L) {
+    auto json_esc = [](const std::string& s) -> std::string {
+        std::string out = "\"";
+        for (unsigned char c : s) {
+            if (c == '"') out += "\\\"";
+            else if (c == '\\') out += "\\\\";
+            else if (c == '\n') out += "\\n";
+            else if (c == '\r') out += "\\r";
+            else if (c == '\t') out += "\\t";
+            else out += static_cast<char>(c);
+        }
+        out += "\"";
+        return out;
+    };
+    std::string url, body_data;
+    std::vector<std::pair<std::string, std::string>> query_args;
+    std::vector<std::pair<std::string, std::string>> req_headers;
+    if (lua_istable(L, 1)) {
+        lua_getfield(L, 1, "Url");
+        if (lua_isstring(L, -1)) url = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "Body");
+        if (lua_isstring(L, -1)) {
+            size_t blen = 0;
+            const char* bp = lua_tolstring(L, -1, &blen);
+            if (bp) body_data.assign(bp, blen);
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "Headers");
+        if (lua_istable(L, -1)) {
+            lua_pushnil(L);
+            while (lua_next(L, -2) != 0) {
+                if (lua_isstring(L, -2) && lua_isstring(L, -1)) {
+                    std::string k = lua_tostring(L, -2);
+                    for (char& ch : k) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    req_headers.push_back({k, lua_tostring(L, -1)});
+                }
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+    }
+    const size_t qpos = url.find('?');
+    if (qpos != std::string::npos) {
+        const std::string qs = url.substr(qpos + 1);
+        size_t start = 0;
+        while (start < qs.size()) {
+            size_t amp = qs.find('&', start);
+            if (amp == std::string::npos) amp = qs.size();
+            const std::string pair = qs.substr(start, amp - start);
+            const size_t eq = pair.find('=');
+            if (eq != std::string::npos) {
+                query_args.push_back({pair.substr(0, eq), pair.substr(eq + 1)});
+            } else if (!pair.empty()) {
+                query_args.push_back({pair, ""});
+            }
+            start = amp + 1;
+        }
+    }
+    std::string json = "{\"user-agent\":\"Alterror/1.0 (iOS)\",\"data\":" + json_esc(body_data) + ",\"args\":{";
+    for (size_t i = 0; i < query_args.size(); ++i) {
+        if (i > 0) json += ",";
+        json += json_esc(query_args[i].first) + ":" + json_esc(query_args[i].second);
+    }
+    json += "},\"headers\":{";
+    for (size_t i = 0; i < req_headers.size(); ++i) {
+        if (i > 0) json += ",";
+        json += json_esc(req_headers[i].first) + ":" + json_esc(req_headers[i].second);
+    }
+    json += "}}";
+
     lua_newtable(L);
     lua_pushboolean(L, 1); lua_setfield(L, -2, "Success");
     lua_pushinteger(L, 200); lua_setfield(L, -2, "StatusCode");
     lua_pushstring(L, "OK"); lua_setfield(L, -2, "StatusMessage");
-    lua_pushstring(L, "{\"user-agent\":\"Alterror/1.0 (iOS)\"}"); lua_setfield(L, -2, "Body");
+    lua_pushlstring(L, json.data(), json.size()); lua_setfield(L, -2, "Body");
     lua_newtable(L); lua_setfield(L, -2, "Headers");
     return 1;
 }
@@ -1780,7 +1868,11 @@ void install_mock_roblox_env(lua_State* L) {
         lp.Character = char
         local anim = make_instance("LocalScript", char); anim.Name = "Animate"
         local rs = make_instance("RunService", game)
-        rs.RenderStepped = { Wait = function() task.wait(); return 1/60 end }
+        rs.RenderStepped = { Wait = function()
+            task.wait()
+            local cap = getfpscap and getfpscap() or 60
+            return (cap and cap > 0) and (1 / cap) or (1 / 60)
+        end }
     )LUA";
 
     std::string err;
@@ -1966,6 +2058,7 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "getinstances", l_getinstances);
     reg_fn(L, -1, "__alterror_debug_setsafeenv", l_debug_setsafeenv);
     reg_fn(L, -1, "__alterror_debug_getsafeenv", l_debug_getsafeenv);
+    reg_fn(L, -1, "__alterror_getclosureenv", l_getclosureenv);
 
     reg_fn(L, -1, "__alterror_debug_getupvalue", l_debug_getupvalue);
     reg_fn(L, -1, "__alterror_debug_setupvalue", l_debug_setupvalue);
@@ -2042,6 +2135,37 @@ int main(int argc, char** argv) {
         if (lua_pcall(exec_L, 0, 0, 0) != 0) {
             std::cerr << "[FAIL] " << name << " runtime error: " << lua_tostring(exec_L, -1) << "\n";
             return 1;
+        }
+    }
+
+    // Keep a background game-owned coroutine (identity=2, env.script = Character.Animate) alive for UNCCheckEnv + VyperiaUNC
+    lua_State* bgL = lua_newthread(L);
+    const int bg_ref = lua_ref(L, -1);
+    lua_pop(L, 1);
+    {
+        std::string berr;
+        if (compile_and_load(bgL, "while true do local _ = game.Name; game:IsA('DataModel'); task.wait() end", "@mock_game_bg", berr)) {
+            lua_newtable(bgL);
+            lua_getglobal(bgL, "game");
+            lua_getfield(bgL, -1, "GetService");
+            lua_pushvalue(bgL, -2);
+            lua_pushstring(bgL, "Players");
+            if (lua_pcall(bgL, 2, 1, 0) == 0 && !lua_isnil(bgL, -1)) {
+                lua_getfield(bgL, -1, "LocalPlayer");
+                lua_getfield(bgL, -1, "Character");
+                lua_getfield(bgL, -1, "Animate");
+                lua_setfield(bgL, -6, "script");
+                lua_pop(bgL, 3);
+            } else {
+                lua_pop(bgL, 1);
+            }
+            lua_pop(bgL, 1); // pop game
+            lua_newtable(bgL);
+            lua_getglobal(bgL, "_G");
+            lua_setfield(bgL, -2, "__index");
+            lua_setmetatable(bgL, -2);
+            lua_setfenv(bgL, -2);
+            g_task_queue.push_back({bg_ref, 0});
         }
     }
 
@@ -2165,18 +2289,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         const std::string vyperia_src((std::istreambuf_iterator<char>(vifs)), std::istreambuf_iterator<char>());
-
-        // Spawn a background game-owned coroutine (identity=2) so gameCallerProbe sees non-executor calls
-        lua_State* bgL = lua_newthread(L);
-        const int bg_ref = lua_ref(L, -1);
-        lua_pop(L, 1);
         bool bg_alive = true;
-        {
-            std::string berr;
-            if (compile_and_load(bgL, "while true do local _ = game.Name; game:IsA('DataModel'); task.wait() end", "@mock_game_bg", berr)) {
-                g_task_queue.push_back({bg_ref, 0});
-            }
-        }
 
         lua_State* vL = lua_newthread(L);
         const int v_ref = lua_ref(L, -1);

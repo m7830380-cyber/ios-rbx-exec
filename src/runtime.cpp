@@ -65,6 +65,7 @@ static_assert(sizeof(ScriptContextResult) == 64);
 std::atomic<uintptr_t> g_base{0};
 std::atomic<bool>      g_attached{false};
 std::atomic<void*>     g_hooked_job{nullptr};
+std::atomic<void*>     g_active_sc{nullptr};
 std::atomic<uint64_t>  g_step_count{0};
 std::atomic<uintptr_t> g_last_sc{0};
 std::atomic<uintptr_t> g_last_ctrl{0};
@@ -185,6 +186,7 @@ void execute_on_vm(uintptr_t base, lua_State* L_vm, const PendingScript& job) {
     auto* p_settop      = fn_at<lua_settop_fn>(base, rbx::offsets::luau::lua_settop);
     auto* p_newthread   = fn_at<lua_newthread_fn>(base, rbx::offsets::luau::lua_newthread);
     auto* p_tolstring   = fn_at<lua_tolstring_fn>(base, rbx::offsets::luau::lua_tolstring);
+    auto* p_task_spawn  = fn_at<task_defer_fn>(base, rbx::offsets::luau::task_spawn);
     auto* p_task_defer  = fn_at<task_defer_fn>(base, rbx::offsets::luau::task_defer);
 
     const int saved_top = p_gettop(L_vm);
@@ -210,7 +212,7 @@ void execute_on_vm(uintptr_t base, lua_State* L_vm, const PendingScript& job) {
     }
 
     apply_executor_env(base, T);
-    const int defer_rc = p_task_defer(T);
+    const int defer_rc = p_task_spawn ? p_task_spawn(T) : p_task_defer(T);
     g_last_defer_rc.store(defer_rc, std::memory_order_relaxed);
     g_executed_count.fetch_add(1, std::memory_order_relaxed);
     p_settop(L_vm, saved_top);
@@ -281,6 +283,7 @@ int hooked_whsj_step(void* job, void* stats) {
         }
     }
     if (is_new_sc) {
+        g_active_sc.store(sc, std::memory_order_release);
         rbx_log(1, "[Alterror] Hooked active ScriptContext Game VM");
         load_autoexec_scripts();
         const int rc = g_orig_whsj_step ? g_orig_whsj_step(job, stats) : 1;
@@ -294,6 +297,12 @@ int hooked_whsj_step(void* job, void* stats) {
             execute_on_vm(base, L_vm, item);
         }
         return rc;
+    }
+
+    // Only drain user scripts on the most recently attached ScriptContext (Ugc Game VM, not background LuaApp)
+    void* active = g_active_sc.load(std::memory_order_acquire);
+    if (active && active != sc) {
+        return g_orig_whsj_step ? g_orig_whsj_step(job, stats) : 1;
     }
 
     // Drain queued scripts BEFORE original step so task_defer schedules them in this frame

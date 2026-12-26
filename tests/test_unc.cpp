@@ -8,10 +8,13 @@
 #include "lua.h"
 #include "lualib.h"
 #include "lapi.h"
+#include "ldo.h"
 #include "lfunc.h"
 #include "lgc.h"
+#include "lmem.h"
 #include "lobject.h"
 #include "lstate.h"
+#include "lstring.h"
 
 #ifdef __APPLE__
 #include <CommonCrypto/CommonCryptor.h>
@@ -40,6 +43,7 @@ constexpr const char* kRegGenv     = "__alterror_genv";
 constexpr const char* kRegRenv     = "__alterror_renv";
 constexpr const char* kRegClosures = "__alterror_closures";
 constexpr const char* kRegHooks    = "__alterror_hooks";
+constexpr const char* kRegOrigHooks= "__alterror_orig_hooks";
 
 struct TaskItem {
     int ref = LUA_NOREF;
@@ -328,11 +332,18 @@ int l_isexecutorclosure(lua_State* L) {
     return 1;
 }
 
+int c_newcclosure_cont(lua_State* L, int /*status*/) {
+    return lua_gettop(L);
+}
+
 int c_newcclosure_trampoline(lua_State* L) {
     const int nargs = lua_gettop(L);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
-    lua_call(L, nargs, LUA_MULTRET);
+    luaD_call(L, L->base, LUA_MULTRET);
+    if (L->status == LUA_YIELD || L->status == LUA_BREAK) {
+        return -1;
+    }
     return lua_gettop(L);
 }
 
@@ -346,7 +357,42 @@ int l_newcclosure(lua_State* L) {
         return 1;
     }
     lua_pushvalue(L, 1);
-    lua_pushcclosure(L, c_newcclosure_trampoline, "newcclosure", 1);
+    lua_pushcclosurek(L, c_newcclosure_trampoline, "newcclosure", 1, c_newcclosure_cont);
+    mark_exec(L, -1);
+    return 1;
+}
+
+int l_isnewcclosure(lua_State* L) {
+    if (!lua_isfunction(L, 1) || !lua_iscfunction(L, 1)) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+    lua_pushboolean(L, (cl && cl->c.f == c_newcclosure_trampoline) ? 1 : 0);
+    return 1;
+}
+
+int l_newlclosure(lua_State* L) {
+    if (!lua_isfunction(L, 1)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    if (!lua_iscfunction(L, 1)) {
+        lua_pushvalue(L, 1);
+        return 1;
+    }
+    std::string err;
+    if (!compile_and_load(L, "local f = ...\nreturn function(...) return f(...) end", "@newlclosure", err)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    apply_env(L);
+    lua_pushvalue(L, 1);
+    if (lua_pcall(L, 1, 1, 0) != 0 || !lua_isfunction(L, -1)) {
+        lua_pop(L, 1);
+        lua_pushnil(L);
+        return 1;
+    }
     mark_exec(L, -1);
     return 1;
 }
@@ -458,19 +504,47 @@ int l_hookfunction(lua_State* L) {
     Closure* new_cl = const_cast<Closure*>(static_cast<const Closure*>(lua_topointer(L, 2)));
 
     lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
+    bool had_prev = false;
     lua_pushlightuserdata(L, old_cl);
     lua_rawget(L, -2);
     if (lua_isfunction(L, -1)) {
+        had_prev = true;
         lua_remove(L, -2);
     } else {
         lua_pop(L, 2);
+    }
+    if (!had_prev) {
         clone_closure_to_stack(L, 1, "orig");
+        lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegOrigHooks);
+        if (lua_istable(L, -1)) {
+            lua_pushlightuserdata(L, old_cl);
+            lua_rawget(L, -2);
+            const bool saved = lua_isfunction(L, -1);
+            lua_pop(L, 1);
+            if (!saved) {
+                lua_pushlightuserdata(L, old_cl);
+                lua_pushvalue(L, -3);
+                lua_rawset(L, -3);
+            }
+        }
+        lua_pop(L, 1);
     }
 
     const uint8_t old_nup = old_cl->nupvalues;
     const uint8_t new_nup = new_cl->nupvalues;
 
+    auto clear_hook = [&]() {
+        lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
+        if (lua_istable(L, -1)) {
+            lua_pushlightuserdata(L, old_cl);
+            lua_pushnil(L);
+            lua_rawset(L, -3);
+        }
+        lua_pop(L, 1);
+    };
+
     if (old_cl->isC && new_cl->isC && new_nup <= old_nup) {
+        clear_hook();
         old_cl->c.f = new_cl->c.f;
         old_cl->c.cont = new_cl->c.cont;
         for (int i = 1; i <= new_nup; ++i) {
@@ -482,6 +556,7 @@ int l_hookfunction(lua_State* L) {
             lua_setupvalue(L, 1, i);
         }
     } else if (!old_cl->isC && !new_cl->isC && new_nup == old_nup) {
+        clear_hook();
         old_cl->stacksize = new_cl->stacksize;
         old_cl->env = new_cl->env;
         old_cl->l.p = new_cl->l.p;
@@ -530,6 +605,42 @@ int l_hookfunction(lua_State* L) {
     return 1;
 }
 
+int l_restorefunction(lua_State* L) {
+    if (!lua_isfunction(L, 1)) return 0;
+    void* target_ptr = const_cast<void*>(lua_topointer(L, 1));
+    if (!target_ptr) return 0;
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegOrigHooks);
+    if (!lua_istable(L, -1)) { lua_pop(L, 1); return 0; }
+    lua_pushlightuserdata(L, target_ptr);
+    lua_rawget(L, -2);
+    if (!lua_isfunction(L, -1)) { lua_pop(L, 2); return 0; }
+    lua_pushlightuserdata(L, target_ptr);
+    lua_pushnil(L);
+    lua_rawset(L, -4);
+    lua_remove(L, -2);
+    lua_insert(L, 2);
+    lua_settop(L, 2);
+    l_hookfunction(L);
+    lua_pop(L, 1);
+    return 0;
+}
+
+int l_isfunctionhooked(lua_State* L) {
+    if (!lua_isfunction(L, 1)) { lua_pushboolean(L, 0); return 1; }
+    const void* target_ptr = lua_topointer(L, 1);
+    bool hooked = false;
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegOrigHooks);
+    if (lua_istable(L, -1) && target_ptr) {
+        lua_pushlightuserdata(L, const_cast<void*>(target_ptr));
+        lua_rawget(L, -2);
+        hooked = lua_isfunction(L, -1);
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+    lua_pushboolean(L, hooked ? 1 : 0);
+    return 1;
+}
+
 int l_getrawmetatable(lua_State* L) {
     if (!lua_getmetatable(L, 1)) lua_pushnil(L);
     return 1;
@@ -557,6 +668,132 @@ int l_getnamecallmethod(lua_State* L) {
     if (name) lua_pushstring(L, name);
     else lua_pushnil(L);
     return 1;
+}
+
+int l_setnamecallmethod(lua_State* L) {
+    if (lua_type(L, 1) == LUA_TSTRING) {
+        size_t len = 0;
+        const char* s = lua_tolstring(L, 1, &len);
+        TString* ts = luaS_newlstr(L, s, len);
+        L->namecall = ts;
+        luaC_objbarrier(L, L, ts);
+    }
+    return 0;
+}
+
+int l_makereadonly(lua_State* L) {
+    if (lua_istable(L, 1)) lua_setreadonly(L, 1, 1);
+    return 0;
+}
+
+int l_makewritable(lua_State* L) {
+    if (lua_istable(L, 1)) lua_setreadonly(L, 1, 0);
+    return 0;
+}
+
+struct TestGcCtx {
+    uint32_t tt_mask = 0;
+    uint8_t gcstate = 0;
+    uint8_t otherwhite = 0;
+    std::vector<std::pair<GCObject*, uint8_t>> items;
+};
+
+bool test_gc_visitor(void* ctx_ptr, lua_Page* /*page*/, GCObject* gco) {
+    auto* ctx = static_cast<TestGcCtx*>(ctx_ptr);
+    const uint8_t tt = gco->gch.tt;
+    if (tt != 0 && tt < 16 && (ctx->tt_mask & (1u << tt)) != 0) {
+        if (ctx->gcstate >= GCSsweepstring) {
+            const uint8_t m = gco->gch.marked;
+            if ((m & ctx->otherwhite) != 0 && (m & bitmask(FIXEDBIT)) == 0) {
+                return false;
+            }
+        }
+        ctx->items.emplace_back(gco, tt);
+    }
+    return false;
+}
+
+int l_getgc(lua_State* L) {
+    const bool inc_tables = (lua_gettop(L) >= 1 && lua_toboolean(L, 1) != 0);
+    TestGcCtx ctx;
+    ctx.tt_mask = (1u << LUA_TFUNCTION) | (inc_tables ? (1u << LUA_TTABLE) : 0);
+    ctx.gcstate = L->global->gcstate;
+    ctx.otherwhite = otherwhite(L->global);
+    const size_t saved_thresh = L->global->GCthreshold;
+    L->global->GCthreshold = SIZE_MAX;
+    luaM_visitgco(L, &ctx, test_gc_visitor);
+    lua_createtable(L, static_cast<int>(ctx.items.size()), 0);
+    int idx = 1;
+    for (const auto& [gco, tt] : ctx.items) {
+        lua_checkstack(L, 2);
+        setobj2s(L, L->top, reinterpret_cast<TValue*>(0)); // overwritten below
+        L->top->value.gc = gco;
+        L->top->tt = tt;
+        L->top++;
+        lua_rawseti(L, -2, idx++);
+    }
+    L->global->GCthreshold = saved_thresh;
+    return 1;
+}
+
+int l_filtergc(lua_State* L) {
+    const std::string kind = luaL_optstring(L, 1, "");
+    const bool has_opts = (lua_gettop(L) >= 2 && lua_istable(L, 2));
+    const bool return_one = (lua_gettop(L) >= 3 && lua_toboolean(L, 3) != 0);
+
+    TestGcCtx ctx;
+    if (kind == "table") ctx.tt_mask = (1u << LUA_TTABLE);
+    else if (kind == "function") ctx.tt_mask = (1u << LUA_TFUNCTION);
+    else { lua_newtable(L); return 1; }
+    ctx.gcstate = L->global->gcstate;
+    ctx.otherwhite = otherwhite(L->global);
+    const size_t saved_thresh = L->global->GCthreshold;
+    L->global->GCthreshold = SIZE_MAX;
+    luaM_visitgco(L, &ctx, test_gc_visitor);
+
+    if (!return_one) lua_newtable(L);
+    int out_idx = 1;
+    for (const auto& [gco, tt] : ctx.items) {
+        lua_checkstack(L, 8);
+        L->top->value.gc = gco;
+        L->top->tt = tt;
+        L->top++;
+        bool match = true;
+        if (has_opts && kind == "table") {
+            lua_getfield(L, 2, "KeyValuePairs");
+            if (lua_istable(L, -1)) {
+                lua_pushnil(L);
+                while (lua_next(L, -2) != 0) {
+                    lua_pushvalue(L, -2);
+                    lua_rawget(L, -5);
+                    if (!lua_rawequal(L, -1, -2)) {
+                        match = false;
+                        lua_pop(L, 3);
+                        break;
+                    }
+                    lua_pop(L, 2);
+                }
+            }
+            lua_pop(L, 1);
+        }
+        if (match) {
+            if (return_one) {
+                L->global->GCthreshold = saved_thresh;
+                return 1;
+            }
+            lua_rawseti(L, -2, out_idx++);
+        } else {
+            lua_pop(L, 1);
+        }
+    }
+    L->global->GCthreshold = saved_thresh;
+    if (return_one) lua_pushnil(L);
+    return 1;
+}
+
+int l_debug_setsafeenv(lua_State* L) {
+    if (lua_istable(L, 1)) lua_setsafeenv(L, 1, lua_toboolean(L, 2) ? 1 : 0);
+    return 0;
 }
 
 int l_debug_getupvalue(lua_State* L) {
@@ -764,11 +1001,12 @@ fs::path safe_ws_path(std::string rel) {
 }
 
 int l_readfile(lua_State* L) {
-    fs::path p = safe_ws_path(luaL_checkstring(L, 1));
+    const char* rel = luaL_checkstring(L, 1);
+    fs::path p = safe_ws_path(rel);
     std::ifstream ifs(p, std::ios::binary);
     if (!ifs) {
-        lua_pushnil(L);
-        return 1;
+        luaL_error(L, "file does not exist: %s", rel);
+        return 0;
     }
     std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     lua_pushlstring(L, data.data(), data.size());
@@ -1008,17 +1246,58 @@ int l_crypt_hash(lua_State* L) {
 }
 
 int l_lz4compress(lua_State* L) {
-    size_t len = 0;
-    const char* s = luaL_checklstring(L, 1, &len);
+    size_t n = 0;
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(luaL_checklstring(L, 1, &n));
+    if (n == 0) { lua_pushstring(L, ""); return 1; }
+
     std::string out;
-    uint8_t tok = static_cast<uint8_t>((len >= 15 ? 15 : len) << 4);
-    out.push_back(static_cast<char>(tok));
-    if (len >= 15) {
-        size_t rem = len - 15;
-        while (rem >= 255) { out.push_back(static_cast<char>(255)); rem -= 255; }
-        out.push_back(static_cast<char>(rem));
+    out.reserve(n + n / 255 + 16);
+    auto write_len = [&](size_t len) {
+        while (len >= 255) { out.push_back(static_cast<char>(255)); len -= 255; }
+        out.push_back(static_cast<char>(len));
+    };
+
+    static constexpr size_t kHashLog = 12;
+    std::vector<int32_t> table(1u << kHashLog, -1);
+    auto hash4 = [](const uint8_t* p) -> uint32_t {
+        uint32_t v = 0;
+        std::memcpy(&v, p, 4);
+        return (v * 2654435761u) >> (32 - kHashLog);
+    };
+
+    size_t anchor = 0, pos = 0;
+    const size_t match_limit = (n >= 12) ? (n - 12) : 0;
+    while (pos < match_limit) {
+        const uint32_t h = hash4(src + pos);
+        const int32_t ref = table[h];
+        table[h] = static_cast<int32_t>(pos);
+        if (ref >= 0 && (pos - static_cast<size_t>(ref)) <= 65535 &&
+            std::memcmp(src + ref, src + pos, 4) == 0) {
+            size_t match_len = 4;
+            const size_t max_end = (n >= 5) ? (n - 5) : n;
+            while (pos + match_len < max_end && src[ref + match_len] == src[pos + match_len]) {
+                ++match_len;
+            }
+            const size_t lit_len = pos - anchor;
+            const size_t ml_code = match_len - 4;
+            out.push_back(static_cast<char>(((lit_len >= 15 ? 15 : lit_len) << 4) | (ml_code >= 15 ? 15 : ml_code)));
+            if (lit_len >= 15) write_len(lit_len - 15);
+            if (lit_len > 0) out.append(reinterpret_cast<const char*>(src + anchor), lit_len);
+            const uint16_t offset = static_cast<uint16_t>(pos - static_cast<size_t>(ref));
+            out.push_back(static_cast<char>(offset & 0xff));
+            out.push_back(static_cast<char>((offset >> 8) & 0xff));
+            if (ml_code >= 15) write_len(ml_code - 15);
+            pos += match_len;
+            anchor = pos;
+            if (pos > 2 && pos < match_limit) table[hash4(src + pos - 2)] = static_cast<int32_t>(pos - 2);
+        } else {
+            ++pos;
+        }
     }
-    out.append(s, len);
+    const size_t last_lit = n - anchor;
+    out.push_back(static_cast<char>((last_lit >= 15 ? 15 : last_lit) << 4));
+    if (last_lit >= 15) write_len(last_lit - 15);
+    if (last_lit > 0) out.append(reinterpret_cast<const char*>(src + anchor), last_lit);
     lua_pushlstring(L, out.data(), out.size());
     return 1;
 }
@@ -1221,6 +1500,11 @@ void install_mock_roblox_env(lua_State* L) {
 
         game = make_instance("DataModel", nil)
         game.Name = "Ugc"
+        workspace = make_instance("Workspace", game)
+        workspace.Name = "Workspace"
+        local hs = make_instance("HttpService", game)
+        hs.Name = "HttpService"
+        hs.GenerateGUID = function() return "12345678-1234-4123-8123-123456789abc" end
         local cg = make_instance("CoreGui", game)
         local rg = make_instance("Folder", cg); rg.Name = "RobloxGui"
         local mods = make_instance("Folder", rg); mods.Name = "Modules"
@@ -1340,6 +1624,9 @@ int main(int argc, char** argv) {
     lua_newtable(L);
     lua_rawsetfield(L, LUA_REGISTRYINDEX, kRegHooks);
 
+    lua_newtable(L);
+    lua_rawsetfield(L, LUA_REGISTRYINDEX, kRegOrigHooks);
+
     lua_pushvalue(L, LUA_GLOBALSINDEX);
     lua_rawsetfield(L, LUA_REGISTRYINDEX, kRegRenv);
 
@@ -1365,15 +1652,25 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "islclosure", l_islclosure);
     reg_fn(L, -1, "isexecutorclosure", l_isexecutorclosure);
     reg_fn(L, -1, "newcclosure", l_newcclosure);
+    reg_fn(L, -1, "isnewcclosure", l_isnewcclosure);
+    reg_fn(L, -1, "newlclosure", l_newlclosure);
     reg_fn(L, -1, "clonefunction", l_clonefunction);
     reg_fn(L, -1, "hookfunction", l_hookfunction);
+    reg_fn(L, -1, "restorefunction", l_restorefunction);
+    reg_fn(L, -1, "isfunctionhooked", l_isfunctionhooked);
     reg_fn(L, -1, "__alterror_get_hook", l_get_hook);
 
     reg_fn(L, -1, "getrawmetatable", l_getrawmetatable);
     reg_fn(L, -1, "setrawmetatable", l_setrawmetatable);
     reg_fn(L, -1, "setreadonly", l_setreadonly);
     reg_fn(L, -1, "isreadonly", l_isreadonly);
+    reg_fn(L, -1, "makereadonly", l_makereadonly);
+    reg_fn(L, -1, "makewritable", l_makewritable);
     reg_fn(L, -1, "getnamecallmethod", l_getnamecallmethod);
+    reg_fn(L, -1, "setnamecallmethod", l_setnamecallmethod);
+    reg_fn(L, -1, "getgc", l_getgc);
+    reg_fn(L, -1, "filtergc", l_filtergc);
+    reg_fn(L, -1, "__alterror_debug_setsafeenv", l_debug_setsafeenv);
 
     reg_fn(L, -1, "__alterror_debug_getupvalue", l_debug_getupvalue);
     reg_fn(L, -1, "__alterror_debug_setupvalue", l_debug_setupvalue);
@@ -1555,14 +1852,58 @@ int main(int argc, char** argv) {
         }
     }
 
-    lua_close(L);
-    fs::remove_all(g_workspace_root, ec);
-
     if (missing > 0) {
         std::cerr << missing << " required UNC test(s) failed!\n";
         return 1;
     }
     std::cout << "[PASS] All " << (sizeof(kMustPass) / sizeof(kMustPass[0]))
               << " Alterror UNC tests passed!\n";
+
+    // 3. Run VyperiaUNC.lua if provided as argv[2]
+    if (argc > 2) {
+        std::ifstream vifs(argv[2]);
+        if (!vifs) {
+            std::cerr << "[FAIL] Failed to open " << argv[2] << "\n";
+            return 1;
+        }
+        const std::string vyperia_src((std::istreambuf_iterator<char>(vifs)), std::istreambuf_iterator<char>());
+        lua_State* vL = lua_newthread(L);
+        const int v_ref = lua_ref(L, -1);
+        lua_pop(L, 1);
+        lua_rawgetfield(vL, LUA_REGISTRYINDEX, kRegGenv);
+        lua_replace(vL, LUA_GLOBALSINDEX);
+
+        std::string verr;
+        if (!compile_and_load(vL, vyperia_src, "@VyperiaUNC", verr)) {
+            std::cerr << "[FAIL] VyperiaUNC compile/load error: " << verr << "\n";
+            return 1;
+        }
+        apply_env(vL);
+        if (lua_pcall(vL, 0, 0, 0) != 0) {
+            std::cerr << "[FAIL] VyperiaUNC runtime error: " << lua_tostring(vL, -1) << "\n";
+            return 1;
+        }
+        for (int iter = 0; iter < 500 && !g_task_queue.empty(); ++iter) {
+            const TaskItem item = g_task_queue.front();
+            g_task_queue.pop_front();
+            lua_getref(vL, item.ref);
+            lua_State* co = lua_tothread(vL, -1);
+            lua_pop(vL, 1);
+            if (co && (lua_status(co) == LUA_YIELD || (lua_status(co) == 0 && lua_gettop(co) > 0))) {
+                const int nargs = (lua_status(co) == LUA_YIELD) ? 0 : item.nargs;
+                const int rc = lua_resume(co, vL, nargs);
+                if (rc == LUA_YIELD) {
+                    g_task_queue.push_back({item.ref, 0});
+                    continue;
+                }
+            }
+            lua_unref(vL, item.ref);
+        }
+        lua_unref(L, v_ref);
+        std::cout << "[OK] VyperiaUNC.lua executed without crashing!\n";
+    }
+
+    lua_close(L);
+    fs::remove_all(g_workspace_root, ec);
     return 0;
 }

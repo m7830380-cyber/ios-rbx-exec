@@ -37,7 +37,7 @@ LDFLAGS   := -dynamiclib -arch arm64 -isysroot $(SDK) \
 all: $(TARGET)
 
 test: $(TEST_BIN)
-	./$(TEST_BIN) tests/UNCCheckEnv.lua
+	./$(TEST_BIN) tests/UNCCheckEnv.lua tests/VyperiaUNC.lua
 
 $(TEST_BIN): tests/test_unc.cpp src/compiler.cpp src/compiler.hpp src/init_scripts.hpp include/offsets.hpp $(LUAU_SRCS) $(LUAU_VM_SRCS)
 	@mkdir -p $(dir $(TEST_BIN))

@@ -24,16 +24,20 @@
 
 #include <algorithm>
 #include <cctype>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <execinfo.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <random>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -52,9 +56,15 @@ struct TaskItem {
 };
 
 int g_identity = 8;
+std::unordered_map<lua_State*, int> g_thread_ids;
 fs::path g_workspace_root;
 std::vector<std::string> g_logs;
 std::deque<TaskItem> g_task_queue;
+
+int get_tid(lua_State* L) {
+    auto it = g_thread_ids.find(L);
+    return (it != g_thread_ids.end()) ? it->second : g_identity;
+}
 
 bool read_varint(const std::string& buf, size_t& pos, uint32_t& out) {
     uint32_t res = 0;
@@ -255,17 +265,17 @@ int l_getexecutorname(lua_State* L) {
 }
 
 int l_checkcaller(lua_State* L) {
-    lua_pushboolean(L, g_identity >= 8 ? 1 : 0);
+    lua_pushboolean(L, get_tid(L) >= 8 ? 1 : 0);
     return 1;
 }
 
 int l_getthreadidentity(lua_State* L) {
-    lua_pushinteger(L, g_identity);
+    lua_pushinteger(L, get_tid(L));
     return 1;
 }
 
 int l_setthreadidentity(lua_State* L) {
-    g_identity = luaL_checkinteger(L, 1);
+    g_thread_ids[L] = luaL_checkinteger(L, 1);
     return 0;
 }
 
@@ -803,6 +813,34 @@ int l_filtergc(lua_State* L) {
     return 1;
 }
 
+int l_getinstances(lua_State* L) {
+    TestGcCtx ctx;
+    ctx.tt_mask = (1u << LUA_TUSERDATA);
+    ctx.gcstate = L->global->gcstate;
+    ctx.otherwhite = otherwhite(L->global);
+    const size_t saved_thresh = L->global->GCthreshold;
+    L->global->GCthreshold = SIZE_MAX;
+    luaM_visitgco(L, &ctx, test_gc_visitor);
+    lua_newtable(L);
+    std::unordered_set<int> seen;
+    int idx = 1;
+    for (const auto& [gco, tt] : ctx.items) {
+        Udata* u = reinterpret_cast<Udata*>(gco);
+        if (u->tag == 1 && u->len >= sizeof(int)) {
+            int id = *reinterpret_cast<const int*>(u->data);
+            if (seen.insert(id).second) {
+                lua_checkstack(L, 2);
+                L->top->value.gc = gco;
+                L->top->tt = tt;
+                L->top++;
+                lua_rawseti(L, -2, idx++);
+            }
+        }
+    }
+    L->global->GCthreshold = saved_thresh;
+    return 1;
+}
+
 int l_debug_setsafeenv(lua_State* L) {
     const int val = lua_toboolean(L, 2) ? 1 : 0;
     if (lua_istable(L, 1)) {
@@ -1222,7 +1260,8 @@ int l_crypt_generatebytes(lua_State* L) {
     int n = luaL_checkinteger(L, 1);
     if (n <= 0) n = 16;
     std::vector<uint8_t> buf(static_cast<size_t>(n));
-    std::mt19937 rng(0x414c5452);
+    static uint32_t seed = 1;
+    std::mt19937 rng(0x414c5452u + (seed++));
     for (auto& b : buf) b = static_cast<uint8_t>(rng() & 0xff);
     std::string out = b64_encode(buf.data(), buf.size());
     lua_pushlstring(L, out.data(), out.size());
@@ -1494,6 +1533,7 @@ int l_task_spawn(lua_State* L) {
         for (int i = 2; i <= 1 + nargs; ++i) lua_pushvalue(L, i);
         lua_xmove(L, co, 1 + nargs);
     }
+    if (g_thread_ids.find(co) == g_thread_ids.end()) g_thread_ids[co] = get_tid(L);
     const int rc = lua_resume(co, L, nargs);
     if (rc == LUA_YIELD) {
         const int ref = lua_ref(L, -1);
@@ -1570,6 +1610,7 @@ void install_mock_roblox_env(lua_State* L) {
                 if key == "IsA" then
                     return function(_, cls)
                         return cls == "Instance" or raw.ClassName == cls or
+                               (cls == "LuaSourceContainer" and (raw.ClassName == "LocalScript" or raw.ClassName == "ModuleScript" or raw.ClassName == "Script")) or
                                (cls == "GuiObject" and (raw.ClassName == "Frame" or raw.ClassName == "TextLabel" or raw.ClassName == "ImageLabel"))
                     end
                 elseif key == "FindFirstChild" then
@@ -1623,6 +1664,8 @@ void install_mock_roblox_env(lua_State* L) {
                     end
                 elseif key == "Destroy" then
                     return function() raw.Parent = nil end
+                elseif key == "PreloadAsync" and raw.ClassName == "ContentProvider" then
+                    return function() end
                 elseif key == "Clone" then
                     return function() return Instance.new(raw.ClassName) end
                 end
@@ -1703,7 +1746,10 @@ void install_mock_roblox_env(lua_State* L) {
         end
 
         Instance = { new = make_instance }
-        Vector2 = { new = function(x, y) return { X = x or 0, Y = y or 0 } end }
+        local v2_mt = { __eq = function(a, b) return type(a) == "table" and type(b) == "table" and a.X == b.X and a.Y == b.Y end }
+        Vector2 = { new = function(x, y) return setmetatable({ X = x or 0, Y = y or 0 }, v2_mt) end }
+        Vector3 = { new = function(x, y, z) return { X = x or 0, Y = y or 0, Z = z or 0 } end }
+        CFrame = { new = function(x, y, z) return { X = x or 0, Y = y or 0, Z = z or 0 } end }
         Color3 = { new = function(r, g, b) return { R = r or 0, G = g or 0, B = b or 0 } end }
         UDim = { new = function(s, o) return { Scale = s or 0, Offset = o or 0 } end }
         UDim2 = { fromOffset = function(x, y) return { X = x, Y = y } end }
@@ -1764,6 +1810,14 @@ int l_mock_instance_id(lua_State* L) {
     return 1;
 }
 
+void crash_signal_handler(int sig) {
+    std::fprintf(stderr, "\n[CRASH SIGNAL] sig=%d\n", sig);
+    void* bt[64];
+    const int n = backtrace(bt, 64);
+    backtrace_symbols_fd(bt, n, STDERR_FILENO);
+    _exit(128 + sig);
+}
+
 int unc_luau_assert_handler(const char* expr, const char* file, int line, const char* func) {
     std::cerr << "[LUAU_ASSERT] " << expr << " at " << file << ":" << line
               << " (" << (func ? func : "?") << ")\n" << std::flush;
@@ -1774,6 +1828,11 @@ int unc_luau_assert_handler(const char* expr, const char* file, int line, const 
 
 int main(int argc, char** argv) {
     std::cout << std::unitbuf;
+    std::signal(SIGSEGV, crash_signal_handler);
+    std::signal(SIGABRT, crash_signal_handler);
+    std::signal(SIGTRAP, crash_signal_handler);
+    std::signal(SIGBUS, crash_signal_handler);
+    std::signal(SIGILL, crash_signal_handler);
     Luau::assertHandler() = unc_luau_assert_handler;
 
     g_workspace_root = fs::temp_directory_path() / "alterror_unc_test_ws";
@@ -1887,6 +1946,7 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "setnamecallmethod", l_setnamecallmethod);
     reg_fn(L, -1, "getgc", l_getgc);
     reg_fn(L, -1, "filtergc", l_filtergc);
+    reg_fn(L, -1, "getinstances", l_getinstances);
     reg_fn(L, -1, "__alterror_debug_setsafeenv", l_debug_setsafeenv);
     reg_fn(L, -1, "__alterror_debug_getsafeenv", l_debug_getsafeenv);
 
@@ -2152,11 +2212,10 @@ int main(int argc, char** argv) {
             lua_State* co = lua_tothread(vL, -1);
             lua_pop(vL, 1);
             if (co && (lua_status(co) == LUA_YIELD || (lua_status(co) == 0 && lua_gettop(co) > 0))) {
-                const int prev_id = g_identity;
-                if (item.ref == bg_ref) g_identity = 2;
+                if (item.ref == bg_ref) g_thread_ids[co] = 2;
+                else if (g_thread_ids.find(co) == g_thread_ids.end()) g_thread_ids[co] = 8;
                 const int nargs = (lua_status(co) == LUA_YIELD) ? 0 : item.nargs;
                 const int rc = lua_resume(co, vL, nargs);
-                g_identity = prev_id;
                 if (rc == LUA_YIELD) {
                     g_task_queue.push_back({item.ref, 0});
                     continue;

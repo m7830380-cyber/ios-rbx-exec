@@ -3690,6 +3690,18 @@ int l_getsignalwhitelist(lua_State* L) {
     }
     pop(L, 1);
 
+    if (!root && g_api.getmetatable(L, LUA_GLOBALSINDEX)) {
+        g_api.rawgetfield(L, -1, "__index");
+        if (g_api.type(L, -1) == LUA_TTABLE) {
+            g_api.rawgetfield(L, -1, "game");
+            if (g_api.type(L, -1) == LUA_TUSERDATA) {
+                root = get_instance_class_desc(L, -1);
+            }
+            pop(L, 1);
+        }
+        pop(L, 2);
+    }
+
     if (root && get_descriptor_rtti_name(root)) {
         for (int depth = 0; depth < 32; ++depth) {
             const void* parent = *reinterpret_cast<const void* const*>(

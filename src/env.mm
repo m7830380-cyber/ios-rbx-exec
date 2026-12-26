@@ -558,7 +558,7 @@ int l_isnewcclosure(lua_State* L) {
         return 1;
     }
     const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
-    const auto* fn = cl ? *reinterpret_cast<lua_CFunction const*>(cl + rbx_struct::cl_c_f) : nullptr;
+    const lua_CFunction fn = cl ? *reinterpret_cast<lua_CFunction const*>(cl + rbx_struct::cl_c_f) : nullptr;
     g_api.pushboolean(L, (fn == c_newcclosure_trampoline) ? 1 : 0);
     return 1;
 }

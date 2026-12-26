@@ -2157,7 +2157,7 @@ void install_mock_roblox_env(lua_State* L) {
         end
         local function is_prop_scriptable(raw, key)
             local cls = raw.ClassName
-            local ov = scriptable_overrides[cls]
+            local ov = scriptable_overrides[raw._id]
             if ov and ov[key] ~= nil then return ov[key] end
             local dh = default_hidden[cls]
             if dh and dh[key] ~= nil then return false end
@@ -2313,7 +2313,7 @@ void install_mock_roblox_env(lua_State* L) {
             local id = next_id
             next_id += 1
             local u = __mock_new_instance_ud(id)
-            local props = { ClassName = cls, Name = cls, _children = {}, Parent = parent, Changed = make_sig() }
+            local props = { ClassName = cls, Name = cls, _id = id, _children = {}, Parent = parent, Changed = make_sig() }
             if cls == "BindableEvent" then props.Event = make_sig()
             elseif cls == "ClickDetector" then props.MouseClick = make_sig()
             elseif cls == "ProximityPrompt" then props.Triggered = make_sig(); props.HoldDuration = 0
@@ -2345,8 +2345,8 @@ void install_mock_roblox_env(lua_State* L) {
             local raw = get_raw(obj)
             if not raw then return false end
             local prev = is_prop_scriptable(raw, prop)
-            scriptable_overrides[raw.ClassName] = scriptable_overrides[raw.ClassName] or {}
-            scriptable_overrides[raw.ClassName][prop] = (val == true)
+            scriptable_overrides[raw._id] = scriptable_overrides[raw._id] or {}
+            scriptable_overrides[raw._id][prop] = (val == true)
             return prev
         end
         function gethiddenproperty(obj, prop)
@@ -2372,7 +2372,7 @@ void install_mock_roblox_env(lua_State* L) {
             local out = {}
             if not raw then return out end
             for k, v in pairs(raw) do
-                if k ~= "_children" and is_prop_scriptable(raw, k) then out[k] = v end
+                if k ~= "_children" and k ~= "_id" and is_prop_scriptable(raw, k) then out[k] = v end
             end
             return out
         end
@@ -2394,7 +2394,16 @@ void install_mock_roblox_env(lua_State* L) {
         Vector3 = { new = function(x, y, z) return { X = x or 0, Y = y or 0, Z = z or 0 } end }
         CFrame = { new = function(x, y, z) return { X = x or 0, Y = y or 0, Z = z or 0 } end }
         Color3 = { new = function(r, g, b) return { R = r or 0, G = g or 0, B = b or 0 } end }
-        Enum = { AssetFetchStatus = { Success = 1, Failure = 2, Loading = 0 } }
+        Enum = {
+            AssetFetchStatus = { Success = 1, Failure = 2, Loading = 0 },
+            RenderPriority = {
+                First = { Value = 0 },
+                Input = { Value = 100 },
+                Camera = { Value = 200 },
+                Character = { Value = 300 },
+                Last = { Value = 2000 },
+            },
+        }
         UDim = { new = function(s, o) return { Scale = s or 0, Offset = o or 0 } end }
         UDim2 = { fromOffset = function(x, y) return { X = x, Y = y } end }
 

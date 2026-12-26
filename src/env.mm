@@ -66,9 +66,9 @@
 }
 
 - (void)receiveLoop {
-    __weak typeof(self) weakSelf = self;
+    __weak AlterrorWSClient* weakSelf = self;
     [_task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage* message, NSError* error) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
+        __strong AlterrorWSClient* strongSelf = weakSelf;
         if (!strongSelf) return;
         if (error) {
             std::lock_guard<std::mutex> lk(strongSelf->_mtx);
@@ -2683,7 +2683,7 @@ int l_isrbxactive(lua_State* L) {
 // Extended Core & Extra Executor Functions
 // ---------------------------------------------------------------------------
 
-void sha384_update_proto(CC_SHA384_CTX* ctx, const uint8_t* proto) {
+void sha384_update_proto(CC_SHA512_CTX* ctx, const uint8_t* proto) {
     if (!proto) return;
     const uint8_t hdr[4] = {
         proto[rbx_struct::proto_nups],
@@ -2753,7 +2753,7 @@ int l_getfunctionhash(lua_State* L) {
         g_api.pushnil(L);
         return 1;
     }
-    CC_SHA384_CTX ctx;
+    CC_SHA512_CTX ctx;
     CC_SHA384_Init(&ctx);
     sha384_update_proto(&ctx, proto);
     uint8_t digest[CC_SHA384_DIGEST_LENGTH]{};
@@ -3204,15 +3204,12 @@ bool safe_get_prop(lua_State* L, int inst_idx, const char* name) {
 
 bool safe_set_prop(lua_State* L, int inst_idx, int val_idx, const char* name) {
     if (!g_api.luaD_pcall) return false;
-    g_api.pushvalue(L, val_idx);
     uint8_t* stack = *reinterpret_cast<uint8_t* const*>(
         reinterpret_cast<uintptr_t>(L) + rbx_struct::state_stack);
     uint8_t* old_top = *reinterpret_cast<uint8_t* const*>(
         reinterpret_cast<uintptr_t>(L) + rbx_struct::state_top);
-    if (!stack || !old_top) {
-        pop(L, 1);
-        return false;
-    }
+    if (!stack || !old_top) return false;
+    g_api.pushvalue(L, val_idx);
     SafeFieldCtx ctx{inst_idx, name};
     const int rc = g_api.luaD_pcall(L, &f_setfield_trampoline, &ctx, old_top - stack, 0);
     if (rc != 0) {

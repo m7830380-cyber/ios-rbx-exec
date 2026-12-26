@@ -1680,7 +1680,7 @@ int l_debug_setname(lua_State* L) {
     const char* s = luaL_checklstring(L, 2, &len);
     TString* ts = luaS_newlstr(L, s, len);
     p->debugname = ts;
-    luaC_barrier(L, p, ts);
+    luaC_objbarrier(L, p, ts);
     return 0;
 }
 
@@ -1696,7 +1696,7 @@ int l_debug_setinfo(lua_State* L) {
         const char* s = lua_tolstring(L, -1, &len);
         TString* ts = luaS_newlstr(L, s, len);
         p->debugname = ts;
-        luaC_barrier(L, p, ts);
+        luaC_objbarrier(L, p, ts);
     }
     lua_pop(L, 1);
 
@@ -1710,7 +1710,7 @@ int l_debug_setinfo(lua_State* L) {
         const char* s = lua_tolstring(L, -1, &len);
         TString* ts = luaS_newlstr(L, s, len);
         p->source = ts;
-        luaC_barrier(L, p, ts);
+        luaC_objbarrier(L, p, ts);
     } else {
         lua_pop(L, 1);
         lua_getfield(L, 2, "short_src");
@@ -1719,7 +1719,7 @@ int l_debug_setinfo(lua_State* L) {
             const char* s = lua_tolstring(L, -1, &len);
             TString* ts = luaS_newlstr(L, s, len);
             p->source = ts;
-            luaC_barrier(L, p, ts);
+            luaC_objbarrier(L, p, ts);
         }
     }
     lua_pop(L, 1);

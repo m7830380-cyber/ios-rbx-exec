@@ -399,7 +399,7 @@ if type(debug) == "table" then
     dbg.getregistry = getreg
     genv.getregistry = getreg
     dbg.setsafeenv = __alterror_debug_setsafeenv
-    dbg.getsafeenv = function(t)
+    dbg.getsafeenv = __alterror_debug_getsafeenv or function(t)
         return type(t) == "table" and isreadonly(t) or false
     end
     dbg.isvalidlevel = function(level)

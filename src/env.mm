@@ -103,6 +103,9 @@ namespace rbx_struct {
     constexpr size_t cl_c_cont        = 0x20;
     constexpr size_t cl_c_f           = 0x28;
 
+    constexpr size_t table_readonly   = 0x04;
+    constexpr size_t table_safeenv    = 0x05;
+
     constexpr size_t proto_source     = 0x08;
     constexpr size_t proto_userdata   = 0x28;
     constexpr size_t proto_nups       = 0x06;
@@ -1269,10 +1272,37 @@ int l_debug_setstack(lua_State* L) {
 }
 
 int l_debug_setsafeenv(lua_State* L) {
-    if (g_api.setsafeenv && g_api.type(L, 1) == LUA_TTABLE) {
-        g_api.setsafeenv(L, 1, g_api.toboolean(L, 2) ? 1 : 0);
+    if (!g_api.setsafeenv) return 0;
+    const int val = g_api.toboolean(L, 2) ? 1 : 0;
+    if (g_api.type(L, 1) == LUA_TTABLE) {
+        g_api.setsafeenv(L, 1, val);
+    } else if (g_api.type(L, 1) == LUA_TFUNCTION) {
+        g_api.getfenv(L, 1);
+        if (g_api.type(L, -1) == LUA_TTABLE) {
+            g_api.setsafeenv(L, -1, val);
+        }
+        pop(L, 1);
     }
     return 0;
+}
+
+int l_debug_getsafeenv(lua_State* L) {
+    bool safe = false;
+    const uint8_t* tbl = nullptr;
+    if (g_api.type(L, 1) == LUA_TTABLE) {
+        tbl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    } else if (g_api.type(L, 1) == LUA_TFUNCTION) {
+        g_api.getfenv(L, 1);
+        if (g_api.type(L, -1) == LUA_TTABLE) {
+            tbl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, -1));
+        }
+        pop(L, 1);
+    }
+    if (tbl) {
+        safe = (tbl[rbx_struct::table_safeenv] != 0);
+    }
+    g_api.pushboolean(L, safe ? 1 : 0);
+    return 1;
 }
 
 int l_getgc(lua_State* L) {
@@ -2590,6 +2620,7 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "filtergc", l_filtergc);
     register_fn(L_vm, -1, "getinstances", l_getinstances);
     register_fn(L_vm, -1, "__alterror_debug_setsafeenv", l_debug_setsafeenv);
+    register_fn(L_vm, -1, "__alterror_debug_getsafeenv", l_debug_getsafeenv);
 
     register_fn(L_vm, -1, "__alterror_debug_getupvalue", l_debug_getupvalue);
     register_fn(L_vm, -1, "__alterror_debug_setupvalue", l_debug_setupvalue);

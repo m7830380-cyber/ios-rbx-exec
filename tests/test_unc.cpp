@@ -804,8 +804,30 @@ int l_filtergc(lua_State* L) {
 }
 
 int l_debug_setsafeenv(lua_State* L) {
-    if (lua_istable(L, 1)) lua_setsafeenv(L, 1, lua_toboolean(L, 2) ? 1 : 0);
+    const int val = lua_toboolean(L, 2) ? 1 : 0;
+    if (lua_istable(L, 1)) {
+        lua_setsafeenv(L, 1, val);
+    } else if (lua_isfunction(L, 1)) {
+        lua_getfenv(L, 1);
+        if (lua_istable(L, -1)) lua_setsafeenv(L, -1, val);
+        lua_pop(L, 1);
+    }
     return 0;
+}
+
+int l_debug_getsafeenv(lua_State* L) {
+    bool safe = false;
+    const LuaTable* tbl = nullptr;
+    if (lua_istable(L, 1)) {
+        tbl = static_cast<const LuaTable*>(lua_topointer(L, 1));
+    } else if (lua_isfunction(L, 1)) {
+        lua_getfenv(L, 1);
+        if (lua_istable(L, -1)) tbl = static_cast<const LuaTable*>(lua_topointer(L, -1));
+        lua_pop(L, 1);
+    }
+    if (tbl) safe = (tbl->safeenv != 0);
+    lua_pushboolean(L, safe ? 1 : 0);
+    return 1;
 }
 
 int l_debug_getupvalue(lua_State* L) {
@@ -1866,6 +1888,7 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "getgc", l_getgc);
     reg_fn(L, -1, "filtergc", l_filtergc);
     reg_fn(L, -1, "__alterror_debug_setsafeenv", l_debug_setsafeenv);
+    reg_fn(L, -1, "__alterror_debug_getsafeenv", l_debug_getsafeenv);
 
     reg_fn(L, -1, "__alterror_debug_getupvalue", l_debug_getupvalue);
     reg_fn(L, -1, "__alterror_debug_setupvalue", l_debug_setupvalue);
@@ -2058,12 +2081,26 @@ int main(int argc, char** argv) {
 
     // 3. Run VyperiaUNC.lua if provided as argv[2]
     if (argc > 2) {
+        g_identity = 8;
         std::ifstream vifs(argv[2]);
         if (!vifs) {
             std::cerr << "[FAIL] Failed to open " << argv[2] << "\n";
             return 1;
         }
         const std::string vyperia_src((std::istreambuf_iterator<char>(vifs)), std::istreambuf_iterator<char>());
+
+        // Spawn a background game-owned coroutine (identity=2) so gameCallerProbe sees non-executor calls
+        lua_State* bgL = lua_newthread(L);
+        const int bg_ref = lua_ref(L, -1);
+        lua_pop(L, 1);
+        bool bg_alive = true;
+        {
+            std::string berr;
+            if (compile_and_load(bgL, "while true do local _ = game.Name; game:IsA('DataModel'); task.wait() end", "@mock_game_bg", berr)) {
+                g_task_queue.push_back({bg_ref, 0});
+            }
+        }
+
         lua_State* vL = lua_newthread(L);
         const int v_ref = lua_ref(L, -1);
         lua_pop(L, 1);
@@ -2076,19 +2113,50 @@ int main(int argc, char** argv) {
             return 1;
         }
         apply_env(vL);
-        if (lua_pcall(vL, 0, 0, 0) != 0) {
+        const int start_rc = lua_resume(vL, L, 0);
+        if (start_rc == LUA_YIELD) {
+            lua_getref(L, v_ref);
+            const int qref = lua_ref(L, -1);
+            lua_pop(L, 1);
+            g_task_queue.push_back({qref, 0});
+        } else if (start_rc != 0) {
             std::cerr << "[FAIL] VyperiaUNC runtime error: " << lua_tostring(vL, -1) << "\n";
             return 1;
         }
+
         for (int iter = 0; iter < 50000 && !g_task_queue.empty(); ++iter) {
+            // Stop once VyperiaUNCResults.complete becomes true
+            lua_rawgetfield(vL, LUA_REGISTRYINDEX, kRegGenv);
+            lua_getfield(vL, -1, "VyperiaUNCResults");
+            bool done_flag = false;
+            if (lua_istable(vL, -1)) {
+                lua_getfield(vL, -1, "complete");
+                done_flag = (lua_toboolean(vL, -1) != 0);
+                lua_pop(vL, 1);
+            }
+            lua_pop(vL, 2);
+            if (done_flag && bg_alive) {
+                bg_alive = false;
+            }
+            if (done_flag && g_task_queue.size() <= 1) {
+                break;
+            }
+
             const TaskItem item = g_task_queue.front();
             g_task_queue.pop_front();
+            if (item.ref == bg_ref && !bg_alive) {
+                lua_unref(L, item.ref);
+                continue;
+            }
             lua_getref(vL, item.ref);
             lua_State* co = lua_tothread(vL, -1);
             lua_pop(vL, 1);
             if (co && (lua_status(co) == LUA_YIELD || (lua_status(co) == 0 && lua_gettop(co) > 0))) {
+                const int prev_id = g_identity;
+                if (item.ref == bg_ref) g_identity = 2;
                 const int nargs = (lua_status(co) == LUA_YIELD) ? 0 : item.nargs;
                 const int rc = lua_resume(co, vL, nargs);
+                g_identity = prev_id;
                 if (rc == LUA_YIELD) {
                     g_task_queue.push_back({item.ref, 0});
                     continue;

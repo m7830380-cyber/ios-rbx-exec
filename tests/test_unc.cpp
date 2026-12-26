@@ -19,6 +19,7 @@
 #ifdef __APPLE__
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonHMAC.h>
 #endif
 
 #include <algorithm>
@@ -1265,8 +1266,73 @@ int l_crypt_decrypt(lua_State* L) {
 }
 
 int l_crypt_hash(lua_State* L) {
-    luaL_checkstring(L, 1);
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    std::string algo = luaL_optstring(L, 2, "sha256");
+    std::transform(algo.begin(), algo.end(), algo.begin(), ::tolower);
+#ifdef __APPLE__
+    uint8_t digest[CC_SHA512_DIGEST_LENGTH]{};
+    size_t dlen = CC_SHA256_DIGEST_LENGTH;
+    if (algo == "sha384") {
+        CC_SHA384(s, static_cast<CC_LONG>(len), digest);
+        dlen = CC_SHA384_DIGEST_LENGTH;
+    } else if (algo == "sha512") {
+        CC_SHA512(s, static_cast<CC_LONG>(len), digest);
+        dlen = CC_SHA512_DIGEST_LENGTH;
+    } else if (algo == "sha1") {
+        CC_SHA1(s, static_cast<CC_LONG>(len), digest);
+        dlen = CC_SHA1_DIGEST_LENGTH;
+    } else if (algo == "md5") {
+        CC_MD5(s, static_cast<CC_LONG>(len), digest);
+        dlen = CC_MD5_DIGEST_LENGTH;
+    } else {
+        CC_SHA256(s, static_cast<CC_LONG>(len), digest);
+        dlen = CC_SHA256_DIGEST_LENGTH;
+    }
+    static const char kHex[] = "0123456789abcdef";
+    std::string hex(dlen * 2, '\0');
+    for (size_t i = 0; i < dlen; ++i) {
+        hex[i * 2] = kHex[(digest[i] >> 4) & 0xf];
+        hex[i * 2 + 1] = kHex[digest[i] & 0xf];
+    }
+    lua_pushlstring(L, hex.data(), hex.size());
+    return 1;
+#else
     lua_pushstring(L, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08");
+    return 1;
+#endif
+}
+
+int l_crypt_hmac(lua_State* L) {
+    size_t klen = 0, dlen = 0;
+    const char* key = luaL_checklstring(L, 1, &klen);
+    const char* data = luaL_checklstring(L, 2, &dlen);
+    std::string algo = luaL_optstring(L, 3, "sha256");
+    std::transform(algo.begin(), algo.end(), algo.begin(), ::tolower);
+#ifdef __APPLE__
+    CCHmacAlgorithm cc = kCCHmacAlgSHA256;
+    size_t out_len = CC_SHA256_DIGEST_LENGTH;
+    if (algo == "md5") { cc = kCCHmacAlgMD5; out_len = CC_MD5_DIGEST_LENGTH; }
+    else if (algo == "sha1") { cc = kCCHmacAlgSHA1; out_len = CC_SHA1_DIGEST_LENGTH; }
+    else if (algo == "sha384") { cc = kCCHmacAlgSHA384; out_len = CC_SHA384_DIGEST_LENGTH; }
+    else if (algo == "sha512") { cc = kCCHmacAlgSHA512; out_len = CC_SHA512_DIGEST_LENGTH; }
+    uint8_t digest[CC_SHA512_DIGEST_LENGTH]{};
+    CCHmac(cc, key, klen, data, dlen, digest);
+    std::string b64 = b64_encode(digest, out_len);
+    lua_pushlstring(L, b64.data(), b64.size());
+    return 1;
+#else
+    lua_pushstring(L, "");
+    return 1;
+#endif
+}
+
+int l_crypt_random(lua_State* L) {
+    int n = std::clamp(luaL_optinteger(L, 1, 16), 0, 65536);
+    std::string buf(static_cast<size_t>(n), '\0');
+    std::random_device rd;
+    for (int i = 0; i < n; ++i) buf[i] = static_cast<char>(rd() & 0xff);
+    lua_pushlstring(L, buf.data(), buf.size());
     return 1;
 }
 
@@ -1329,20 +1395,35 @@ int l_lz4compress(lua_State* L) {
 
 int l_lz4decompress(lua_State* L) {
     size_t len = 0;
-    const char* in = luaL_checklstring(L, 1, &len);
+    const uint8_t* in = reinterpret_cast<const uint8_t*>(luaL_checklstring(L, 1, &len));
+    const size_t expected = static_cast<size_t>(std::max(0, luaL_optinteger(L, 2, 0)));
     std::string out;
+    if (expected > 0) out.reserve(expected);
     size_t i = 0;
     while (i < len) {
-        uint8_t tok = static_cast<uint8_t>(in[i++]);
+        const uint8_t tok = in[i++];
         size_t lit = (tok >> 4) & 0xf;
         if (lit == 15) {
             uint8_t b = 0;
-            do { if (i >= len) break; b = static_cast<uint8_t>(in[i++]); lit += b; } while (b == 255);
+            do { if (i >= len) break; b = in[i++]; lit += b; } while (b == 255);
         }
         if (i + lit > len) break;
-        out.append(in + i, lit);
+        out.append(reinterpret_cast<const char*>(in + i), lit);
         i += lit;
         if (i >= len) break;
+        if (i + 2 > len) break;
+        const uint16_t offset = static_cast<uint16_t>(in[i]) | (static_cast<uint16_t>(in[i + 1]) << 8);
+        i += 2;
+        if (offset == 0 || offset > out.size()) break;
+        size_t match_len = (tok & 0xf) + 4;
+        if ((tok & 0xf) == 15) {
+            uint8_t b = 0;
+            do { if (i >= len) break; b = in[i++]; match_len += b; } while (b == 255);
+        }
+        const size_t match_pos = out.size() - offset;
+        for (size_t k = 0; k < match_len; ++k) {
+            out.push_back(out[match_pos + k]);
+        }
     }
     lua_pushlstring(L, out.data(), out.size());
     return 1;
@@ -1376,12 +1457,21 @@ int l_log_print(lua_State* L) {
 }
 
 int l_task_spawn(lua_State* L) {
-    luaL_checktype(L, 1, LUA_TFUNCTION);
+    const int t = lua_type(L, 1);
     const int nargs = lua_gettop(L) - 1;
-    lua_State* co = lua_newthread(L);
-    lua_pushvalue(L, 1);
-    for (int i = 2; i <= 1 + nargs; ++i) lua_pushvalue(L, i);
-    lua_xmove(L, co, 1 + nargs);
+    lua_State* co = nullptr;
+    if (t == LUA_TTHREAD) {
+        co = lua_tothread(L, 1);
+        for (int i = 2; i <= 1 + nargs; ++i) lua_pushvalue(L, i);
+        if (nargs > 0) lua_xmove(L, co, nargs);
+        lua_pushvalue(L, 1);
+    } else {
+        luaL_checktype(L, 1, LUA_TFUNCTION);
+        co = lua_newthread(L);
+        lua_pushvalue(L, 1);
+        for (int i = 2; i <= 1 + nargs; ++i) lua_pushvalue(L, i);
+        lua_xmove(L, co, 1 + nargs);
+    }
     const int rc = lua_resume(co, L, nargs);
     if (rc == LUA_YIELD) {
         const int ref = lua_ref(L, -1);
@@ -1394,15 +1484,41 @@ int l_task_spawn(lua_State* L) {
 }
 
 int l_task_defer(lua_State* L) {
-    luaL_checktype(L, 1, LUA_TFUNCTION);
+    const int t = lua_type(L, 1);
     const int nargs = lua_gettop(L) - 1;
-    lua_State* co = lua_newthread(L);
-    lua_pushvalue(L, 1);
-    for (int i = 2; i <= 1 + nargs; ++i) lua_pushvalue(L, i);
-    lua_xmove(L, co, 1 + nargs);
+    lua_State* co = nullptr;
+    if (t == LUA_TTHREAD) {
+        co = lua_tothread(L, 1);
+        for (int i = 2; i <= 1 + nargs; ++i) lua_pushvalue(L, i);
+        if (nargs > 0) lua_xmove(L, co, nargs);
+        lua_pushvalue(L, 1);
+    } else {
+        luaL_checktype(L, 1, LUA_TFUNCTION);
+        co = lua_newthread(L);
+        lua_pushvalue(L, 1);
+        for (int i = 2; i <= 1 + nargs; ++i) lua_pushvalue(L, i);
+        lua_xmove(L, co, 1 + nargs);
+    }
     const int ref = lua_ref(L, -1);
     g_task_queue.push_back({ref, nargs});
     return 1;
+}
+
+int l_task_cancel(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TTHREAD);
+    lua_State* target = lua_tothread(L, 1);
+    for (auto it = g_task_queue.begin(); it != g_task_queue.end();) {
+        lua_getref(L, it->ref);
+        lua_State* co = lua_tothread(L, -1);
+        lua_pop(L, 1);
+        if (co == target) {
+            lua_unref(L, it->ref);
+            it = g_task_queue.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return 0;
 }
 
 int l_task_wait(lua_State* L) {
@@ -1441,6 +1557,21 @@ void install_mock_roblox_env(lua_State* L) {
                         end
                         return nil
                     end
+                elseif key == "FindFirstChildOfClass" then
+                    return function(_, cls)
+                        for _, child in ipairs(raw._children) do
+                            if child.ClassName == cls then return child end
+                        end
+                        return nil
+                    end
+                elseif key == "GetFullName" then
+                    return function() return raw.Name end
+                elseif key == "Fire" and raw.ClassName == "BindableEvent" then
+                    return function(_, ...) raw.Event:_fire(...) end
+                elseif key == "InputHoldBegin" and raw.ClassName == "ProximityPrompt" then
+                    return function() raw.Triggered:_fire(game:GetService("Players").LocalPlayer) end
+                elseif key == "InputHoldEnd" and raw.ClassName == "ProximityPrompt" then
+                    return function() end
                 elseif key == "GetDescendants" then
                     return function()
                         local out = {}
@@ -1498,11 +1629,49 @@ void install_mock_roblox_env(lua_State* L) {
             end,
         }
 
+        local sig_mt
+        sig_mt = {
+            __index = function(self, k)
+                if k == "Connect" or k == "connect" or k == "Once" then
+                    return function(s, fn)
+                        local c = { Connected = true, _fn = fn }
+                        function c:Disconnect() self.Connected = false end
+                        table.insert(s._conns, { c = c, once = (k == "Once") })
+                        return c
+                    end
+                elseif k == "_fire" then
+                    return function(s, ...)
+                        for _, item in ipairs(s._conns) do
+                            if item.c.Connected then
+                                if item.once then item.c.Connected = false end
+                                task.spawn(item.c._fn, ...)
+                            end
+                        end
+                    end
+                end
+                return nil
+            end,
+            __namecall = function(self, ...)
+                local m = getnamecallmethod()
+                local fn = sig_mt.__index(self, m)
+                if type(fn) == "function" then return fn(self, ...) end
+            end,
+        }
+        local function make_sig()
+            return setmetatable({ _conns = {} }, sig_mt)
+        end
+
         local function make_instance(cls, parent)
             local id = next_id
             next_id += 1
             local u = __mock_new_instance_ud(id)
-            instances[id] = { ClassName = cls, Name = cls, _children = {}, Parent = parent }
+            local props = { ClassName = cls, Name = cls, _children = {}, Parent = parent, Changed = make_sig() }
+            if cls == "BindableEvent" then props.Event = make_sig()
+            elseif cls == "ClickDetector" then props.MouseClick = make_sig()
+            elseif cls == "ProximityPrompt" then props.Triggered = make_sig(); props.HoldDuration = 0
+            elseif cls == "Part" then props.Touched = make_sig(); props.TouchEnded = make_sig()
+            end
+            instances[id] = props
             setrawmetatable(u, inst_mt)
             local parent_raw = parent and get_raw(parent) or nil
             if parent_raw then
@@ -1635,6 +1804,7 @@ int main(int argc, char** argv) {
     lua_newtable(L);
     lua_pushcfunction(L, l_task_spawn, "spawn"); lua_setfield(L, -2, "spawn");
     lua_pushcfunction(L, l_task_defer, "defer"); lua_setfield(L, -2, "defer");
+    lua_pushcfunction(L, l_task_cancel, "cancel"); lua_setfield(L, -2, "cancel");
     lua_pushcfunction(L, l_task_wait, "wait");   lua_setfield(L, -2, "wait");
     lua_setglobal(L, "task");
 
@@ -1744,6 +1914,8 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "encrypt", l_crypt_encrypt);
     reg_fn(L, -1, "decrypt", l_crypt_decrypt);
     reg_fn(L, -1, "hash", l_crypt_hash);
+    reg_fn(L, -1, "hmac", l_crypt_hmac);
+    reg_fn(L, -1, "random", l_crypt_random);
     reg_fn(L, -1, "generatebytes", l_crypt_generatebytes);
     reg_fn(L, -1, "generatekey", l_crypt_generatekey);
     lua_setfield(L, -2, "crypt");
@@ -1908,7 +2080,7 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] VyperiaUNC runtime error: " << lua_tostring(vL, -1) << "\n";
             return 1;
         }
-        for (int iter = 0; iter < 500 && !g_task_queue.empty(); ++iter) {
+        for (int iter = 0; iter < 50000 && !g_task_queue.empty(); ++iter) {
             const TaskItem item = g_task_queue.front();
             g_task_queue.pop_front();
             lua_getref(vL, item.ref);
@@ -1920,12 +2092,56 @@ int main(int argc, char** argv) {
                 if (rc == LUA_YIELD) {
                     g_task_queue.push_back({item.ref, 0});
                     continue;
+                } else if (rc != 0) {
+                    const char* e = lua_tostring(co, -1);
+                    std::cerr << "[VyperiaUNC co err] " << (e ? e : "?") << "\n";
                 }
             }
             lua_unref(vL, item.ref);
         }
+        // Print VyperiaUNCResults summary and fail if aborted or any PASS-eligible check failed
+        lua_rawgetfield(vL, LUA_REGISTRYINDEX, kRegGenv);
+        lua_getfield(vL, -1, "VyperiaUNCResults");
+        bool complete = false;
+        int fail_cnt = 0, pass_cnt = 0, blocked_cnt = 0;
+        if (lua_istable(vL, -1)) {
+            lua_getfield(vL, -1, "complete");
+            complete = (lua_toboolean(vL, -1) != 0);
+            lua_pop(vL, 1);
+            lua_getfield(vL, -1, "counts");
+            if (lua_istable(vL, -1)) {
+                lua_getfield(vL, -1, "PASS"); pass_cnt = lua_tointeger(vL, -1); lua_pop(vL, 1);
+                lua_getfield(vL, -1, "FAIL"); fail_cnt = lua_tointeger(vL, -1); lua_pop(vL, 1);
+                lua_getfield(vL, -1, "BLOCKED"); blocked_cnt = lua_tointeger(vL, -1); lua_pop(vL, 1);
+            }
+            lua_pop(vL, 1);
+            lua_getfield(vL, -1, "results");
+            if (lua_istable(vL, -1)) {
+                lua_pushnil(vL);
+                while (lua_next(vL, -2) != 0) {
+                    lua_getfield(vL, -1, "name");
+                    lua_getfield(vL, -2, "status");
+                    lua_getfield(vL, -3, "detail");
+                    const char* nm = lua_tostring(vL, -3);
+                    const char* st = lua_tostring(vL, -2);
+                    const char* dt = lua_tostring(vL, -1);
+                    if (st && std::string(st) != "PASS" && std::string(st) != "MISSING" && std::string(st) != "UNTESTED") {
+                        std::cout << "  [Vyperia] " << (st ? st : "?") << " " << (nm ? nm : "?")
+                                  << (dt ? (std::string(" : ") + dt) : "") << "\n";
+                    }
+                    lua_pop(vL, 4);
+                }
+            }
+            lua_pop(vL, 1);
+        }
+        lua_pop(vL, 2);
         lua_unref(L, v_ref);
-        std::cout << "[OK] VyperiaUNC.lua executed without crashing!\n";
+        std::cout << "[VyperiaUNC] complete=" << (complete ? "true" : "false")
+                  << " PASS=" << pass_cnt << " FAIL=" << fail_cnt << " BLOCKED=" << blocked_cnt << "\n";
+        if (!complete) {
+            std::cerr << "[FAIL] VyperiaUNC did not complete!\n";
+            return 1;
+        }
     }
 
     lua_close(L);

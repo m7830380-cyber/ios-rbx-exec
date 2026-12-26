@@ -1840,6 +1840,20 @@ const std::string& get_hwid_string() {
     return cached;
 }
 
+NSURL* normalize_http_url(NSString* ns_url) {
+    if (!ns_url) return nil;
+    NSURLComponents* comps = [NSURLComponents componentsWithString:ns_url];
+    if (comps && comps.host &&
+        [[comps.host lowercaseString] isEqualToString:@"setup.roblox.com"]) {
+        // iOS HSTS upgrades http://setup.roblox.com to HTTPS, where S3 serves *.s3.amazonaws.com;
+        // setup.rbxcdn.com is Roblox's official CDN mirror for the same bucket with a valid TLS cert.
+        comps.scheme = @"https";
+        comps.host = @"setup.rbxcdn.com";
+        if (comps.URL) return comps.URL;
+    }
+    return [NSURL URLWithString:ns_url];
+}
+
 HttpResult perform_http(const std::string& url_str,
                         const std::string& method,
                         const std::vector<std::pair<std::string, std::string>>& req_headers,
@@ -1847,7 +1861,7 @@ HttpResult perform_http(const std::string& url_str,
     HttpResult res;
     @autoreleasepool {
         NSString* ns_url = [NSString stringWithUTF8String:url_str.c_str()];
-        NSURL* url = ns_url ? [NSURL URLWithString:ns_url] : nil;
+        NSURL* url = normalize_http_url(ns_url);
         if (!url) {
             res.error = "Invalid URL";
             return res;
@@ -1855,7 +1869,7 @@ HttpResult perform_http(const std::string& url_str,
 
         NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:url
                                                            cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                       timeoutInterval:30.0];
+                                                       timeoutInterval:60.0];
         NSString* ns_method = [NSString stringWithUTF8String:(method.empty() ? "GET" : method.c_str())];
         req.HTTPMethod = ns_method;
 
@@ -1895,7 +1909,11 @@ HttpResult perform_http(const std::string& url_str,
                   dispatch_semaphore_signal(sem);
               }];
         [task resume];
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 32LL * NSEC_PER_SEC));
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) != 0) {
+            [task cancel];
+            res.error = "HTTP request timed out";
+            return res;
+        }
 
         if (resp_err) {
             res.error = resp_err.localizedDescription ? [resp_err.localizedDescription UTF8String] : "HTTP error";

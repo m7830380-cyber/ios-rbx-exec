@@ -2598,6 +2598,14 @@ int main(int argc, char** argv) {
     // 2. Boot Luau 0.750 VM with mock Roblox environment + Alterror executor env + run UNCCheckEnv.lua
     lua_State* L = luaL_newstate();
     luaL_openlibs(L);
+    g_thread_ids[L] = 8;
+    L->global->cb.userthread = [](lua_State* parent, lua_State* child) {
+        if (parent) {
+            g_thread_ids[child] = get_tid(parent);
+        } else {
+            g_thread_ids.erase(child);
+        }
+    };
 
     lua_pushcfunction(L, l_log_print, "print"); lua_setglobal(L, "print");
     lua_pushcfunction(L, l_log_print, "warn");  lua_setglobal(L, "warn");
@@ -2790,6 +2798,7 @@ int main(int argc, char** argv) {
     lua_State* bgL = lua_newthread(L);
     const int bg_ref = lua_ref(L, -1);
     lua_pop(L, 1);
+    g_thread_ids[bgL] = 2;
     {
         std::string berr;
         if (compile_and_load(bgL, "while true do local _ = game.Name; game:IsA('DataModel'); task.wait() end", "@mock_game_bg", berr)) {
@@ -2977,7 +2986,9 @@ int main(int argc, char** argv) {
             assert(isnetworkowner(part) == true, "unanchored Workspace Part failed isnetworkowner")
             part.Anchored = true
             assert(isnetworkowner(part) == false, "anchored Part should not be network-owned")
+            part:Destroy()
         )LUA";
+        g_thread_ids[exec_L] = 8;
         std::string fx_err;
         auto prev_useratom = L->global->cb.useratom;
         L->global->cb.useratom = [](lua_State* /*L*/, const char* s, size_t len) -> int16_t {
@@ -3054,6 +3065,7 @@ int main(int argc, char** argv) {
     // 3. Run VyperiaUNC.lua if provided as argv[2]
     if (argc > 2) {
         g_identity = 8;
+        g_thread_ids[L] = 8;
         std::ifstream vifs(argv[2]);
         if (!vifs) {
             std::cerr << "[FAIL] Failed to open " << argv[2] << "\n";

@@ -2924,7 +2924,14 @@ int main(int argc, char** argv) {
             assert(type(objs) == "table" and #objs == 1 and typeof(objs[1]) == "Instance", "getobjects failed")
         )LUA";
         std::string fx_err;
-        if (!compile_and_load(exec_L, kFixTestsLua, "@test_fixes", fx_err)) {
+        auto prev_useratom = L->global->cb.useratom;
+        L->global->cb.useratom = [](const char* s, size_t len) -> int16_t {
+            if (!s || len == 0) return -1;
+            return static_cast<int16_t>(1 + (static_cast<unsigned char>(s[0]) % 31));
+        };
+        const bool compiled_fixes = compile_and_load(exec_L, kFixTestsLua, "@test_fixes", fx_err);
+        L->global->cb.useratom = prev_useratom;
+        if (!compiled_fixes) {
             std::cerr << "[FAIL] test_fixes compile/load failed: " << fx_err << "\n";
             return 1;
         }

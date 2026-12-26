@@ -2700,8 +2700,8 @@ int l_messagebox(lua_State* L) {
     sync->code = default_code;
 
     @autoreleasepool {
-        NSString* ns_title = [[NSString stringWithUTF8String:caption.c_str()] ?: @"Alterror" copy];
-        NSString* ns_msg = [[NSString stringWithUTF8String:text.c_str()] ?: @"" copy];
+        NSString* ns_title = [NSString stringWithUTF8String:caption.c_str()] ?: @"Alterror";
+        NSString* ns_msg = [NSString stringWithUTF8String:text.c_str()] ?: @"";
         dispatch_async(dispatch_get_main_queue(), ^{
             auto finish = [sync](int code) {
                 {
@@ -2732,8 +2732,6 @@ int l_messagebox(lua_State* L) {
             }
             if (!root) {
                 finish(default_code);
-                [ns_title release];
-                [ns_msg release];
                 return;
             }
 
@@ -2781,8 +2779,6 @@ int l_messagebox(lua_State* L) {
                     break;
             }
             [root presentViewController:alert animated:YES completion:nil];
-            [ns_title release];
-            [ns_msg release];
         });
     }
 

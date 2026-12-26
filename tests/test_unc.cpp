@@ -2925,7 +2925,7 @@ int main(int argc, char** argv) {
         )LUA";
         std::string fx_err;
         auto prev_useratom = L->global->cb.useratom;
-        L->global->cb.useratom = [](const char* s, size_t len) -> int16_t {
+        L->global->cb.useratom = [](lua_State* /*L*/, const char* s, size_t len) -> int16_t {
             if (!s || len == 0) return -1;
             return static_cast<int16_t>(1 + (static_cast<unsigned char>(s[0]) % 31));
         };

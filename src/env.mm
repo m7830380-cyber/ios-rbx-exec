@@ -89,6 +89,10 @@ namespace rbx_struct {
     constexpr size_t gc_marked        = 0x02;
     constexpr uint8_t bit_black       = 0x04;
     constexpr uint8_t bit_white       = 0x03;
+    constexpr uint8_t bit_fixed       = 0x08;
+    constexpr size_t global_gcstate   = 0x29;
+    constexpr size_t global_curwhite  = 0x2a;
+    constexpr size_t global_gcthresh  = 0x38;
 
     constexpr size_t cl_isC           = 0x03;
     constexpr size_t cl_stacksize     = 0x04;
@@ -866,8 +870,7 @@ int l_restorefunction(lua_State* L) {
     g_api.rawset(L, -4);
     g_api.remove(L, -2); // remove kRegOrigHooks, leaving orig_fn at top
 
-    g_api.settop(L, 2);
-    g_api.replace(L, 2);
+    g_api.insert(L, 2);
     g_api.settop(L, 2);
     l_hookfunction(L);
     pop(L, 1);
@@ -1064,24 +1067,58 @@ int l_debug_setconstant(lua_State* L) {
     return 0;
 }
 
+struct GcPauseGuard {
+    size_t* thresh_ptr = nullptr;
+    size_t saved = 0;
+    explicit GcPauseGuard(lua_State* L) {
+        const uintptr_t g = *reinterpret_cast<const uintptr_t*>(
+            reinterpret_cast<uintptr_t>(L) + rbx_struct::state_global);
+        if (g) {
+            thresh_ptr = reinterpret_cast<size_t*>(g + rbx_struct::global_gcthresh);
+            saved = *thresh_ptr;
+            *thresh_ptr = SIZE_MAX;
+        }
+    }
+    ~GcPauseGuard() {
+        if (thresh_ptr) *thresh_ptr = saved;
+    }
+};
+
 struct GcVisitContext {
     uint32_t tt_mask = 0;
+    uint8_t gcstate = 0;
+    uint8_t otherwhite = 0;
     std::vector<std::pair<void*, uint8_t>> items;
 };
 
 bool gc_visitor(void* ctx_ptr, void* /*page*/, void* gco) {
     auto* ctx = static_cast<GcVisitContext*>(ctx_ptr);
-    const uint8_t tt = *reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(gco) + 1);
-    if (tt < 16 && (ctx->tt_mask & (1u << tt)) != 0) {
+    const auto* hdr = reinterpret_cast<const uint8_t*>(gco);
+    const uint8_t tt = hdr[1];
+    if (tt != 0 && tt < 16 && (ctx->tt_mask & (1u << tt)) != 0) {
+        // Skip dead (unswept) objects during sweep phases to avoid dangling metatables/envs
+        if (ctx->gcstate >= 4) {
+            const uint8_t marked = hdr[rbx_struct::gc_marked];
+            if ((marked & ctx->otherwhite) != 0 && (marked & rbx_struct::bit_fixed) == 0) {
+                return false;
+            }
+        }
         ctx->items.emplace_back(gco, tt);
     }
-    return true;
+    return false;
 }
 
 void collect_gc_objects(lua_State* L, uint32_t tt_mask, std::vector<std::pair<void*, uint8_t>>& out) {
     if (!g_api.visitgco) return;
     GcVisitContext ctx;
     ctx.tt_mask = tt_mask;
+    const uintptr_t g = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_global);
+    if (g) {
+        ctx.gcstate = *reinterpret_cast<const uint8_t*>(g + rbx_struct::global_gcstate);
+        const uint8_t curwhite = *reinterpret_cast<const uint8_t*>(g + rbx_struct::global_curwhite);
+        ctx.otherwhite = static_cast<uint8_t>(curwhite ^ rbx_struct::bit_white);
+    }
     g_api.visitgco(L, &ctx, gc_visitor);
     out = std::move(ctx.items);
 }
@@ -1113,6 +1150,7 @@ int l_debug_getproto(lua_State* L) {
     }
     void* sub = p_arr[idx - 1];
     if (active) {
+        GcPauseGuard gc_guard(L);
         g_api.createtable(L, 0, 0);
         std::vector<std::pair<void*, uint8_t>> objs;
         collect_gc_objects(L, (1u << LUA_TFUNCTION), objs);
@@ -1241,6 +1279,7 @@ int l_getgc(lua_State* L) {
     const bool include_tables = (g_api.gettop(L) >= 1 && g_api.toboolean(L, 1) != 0);
     uint32_t mask = (1u << LUA_TFUNCTION);
     if (include_tables) mask |= (1u << LUA_TTABLE);
+    GcPauseGuard gc_guard(L);
     std::vector<std::pair<void*, uint8_t>> objs;
     collect_gc_objects(L, mask, objs);
     g_api.createtable(L, static_cast<int>(objs.size()), 0);
@@ -1257,6 +1296,7 @@ int l_filtergc(lua_State* L) {
     const bool has_opts = (g_api.gettop(L) >= 2 && g_api.type(L, 2) == LUA_TTABLE);
     const bool return_one = (g_api.gettop(L) >= 3 && g_api.toboolean(L, 3) != 0);
 
+    GcPauseGuard gc_guard(L);
     std::vector<std::pair<void*, uint8_t>> objs;
     if (kind == "table") {
         collect_gc_objects(L, (1u << LUA_TTABLE), objs);
@@ -1298,7 +1338,7 @@ int l_filtergc(lua_State* L) {
                         g_api.rawget(L, -5);
                         if (g_api.type(L, -1) == LUA_TNIL) {
                             match = false;
-                            pop(L, 2);
+                            pop(L, 3);
                             break;
                         }
                         pop(L, 2);
@@ -1463,6 +1503,7 @@ int l_getinstances(lua_State* L) {
     g_api.createtable(L, 0, 0);
     if (!inst_mt) return 1;
 
+    GcPauseGuard gc_guard(L);
     std::vector<std::pair<void*, uint8_t>> objs;
     collect_gc_objects(L, (1u << LUA_TUSERDATA), objs);
     std::unordered_set<void*> seen;
@@ -1754,21 +1795,28 @@ NSString* resolve_workspace_path(const std::string& rel) {
 }
 
 int l_readfile(lua_State* L) {
+    bool found = false;
+    std::string err_msg;
     @autoreleasepool {
         const std::string rel = to_std_string(L, 1);
         NSString* p = resolve_workspace_path(rel);
         NSData* d = p ? [NSData dataWithContentsOfFile:p] : nil;
-        if (!d) {
-            if (g_api.error) {
-                g_api.pushstring(L, ("file does not exist: " + rel).c_str());
-                g_api.error(L);
-            }
-            g_api.pushnil(L);
-            return 1;
+        if (d) {
+            g_api.pushlstring(L, static_cast<const char*>(d.bytes), d.length);
+            found = true;
+        } else {
+            err_msg = "file does not exist: " + rel;
         }
-        g_api.pushlstring(L, static_cast<const char*>(d.bytes), d.length);
-        return 1;
     }
+    if (found) return 1;
+    if (g_api.error) {
+        g_api.pushstring(L, err_msg.c_str());
+        err_msg.clear();
+        err_msg.shrink_to_fit();
+        g_api.error(L);
+    }
+    g_api.pushnil(L);
+    return 1;
 }
 
 int l_writefile(lua_State* L) {

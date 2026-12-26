@@ -245,24 +245,25 @@ void* resolve_script_context(uintptr_t /*base*/, void* job) noexcept {
 
 int hooked_whsj_step(void* job, void* stats) {
     g_step_count.fetch_add(1, std::memory_order_relaxed);
-    const int rc = g_orig_whsj_step ? g_orig_whsj_step(job, stats) : 1;
 
     const uintptr_t base = g_base.load(std::memory_order_acquire);
-    if (!base) return rc;
-
-    void* sc = resolve_script_context(base, job);
-    if (!sc) return rc;
-
-    const uintptr_t gs0 = reinterpret_cast<uintptr_t>(sc) + rbx::offsets::script_context::gs_base;
-    const uintptr_t l_addr = rbx::offsets::deobfuscate_lua_state(gs0);
-    const uintptr_t l1_addr = rbx::offsets::deobfuscate_lua_state(
-        gs0 + rbx::offsets::script_context::gs_stride);
-    g_last_l0.store(l_addr, std::memory_order_relaxed);
-    g_last_l1.store(l1_addr, std::memory_order_relaxed);
-    if (l_addr < 0x100000000ULL || l_addr >= 0x10000000000ULL || (l_addr & 0x7ULL) != 0) {
-        return rc;
+    void* sc = base ? resolve_script_context(base, job) : nullptr;
+    lua_State* L_vm = nullptr;
+    if (sc) {
+        const uintptr_t gs0 = reinterpret_cast<uintptr_t>(sc) + rbx::offsets::script_context::gs_base;
+        const uintptr_t l_addr = rbx::offsets::deobfuscate_lua_state(gs0);
+        const uintptr_t l1_addr = rbx::offsets::deobfuscate_lua_state(
+            gs0 + rbx::offsets::script_context::gs_stride);
+        g_last_l0.store(l_addr, std::memory_order_relaxed);
+        g_last_l1.store(l1_addr, std::memory_order_relaxed);
+        if (l_addr >= 0x100000000ULL && l_addr < 0x10000000000ULL && (l_addr & 0x7ULL) == 0) {
+            L_vm = reinterpret_cast<lua_State*>(l_addr);
+        }
     }
-    lua_State* L_vm = reinterpret_cast<lua_State*>(l_addr);
+
+    if (!L_vm) {
+        return g_orig_whsj_step ? g_orig_whsj_step(job, stats) : 1;
+    }
 
     g_attached.store(true, std::memory_order_release);
 
@@ -282,10 +283,21 @@ int hooked_whsj_step(void* job, void* stats) {
     if (is_new_sc) {
         rbx_log(1, "[Alterror] Hooked active ScriptContext Game VM");
         load_autoexec_scripts();
+        const int rc = g_orig_whsj_step ? g_orig_whsj_step(job, stats) : 1;
+        install_executor_env(base, L_vm);
+        std::deque<PendingScript> batch;
+        {
+            std::lock_guard<std::mutex> lk(g_queue_mtx);
+            if (!g_script_queue.empty()) batch.swap(g_script_queue);
+        }
+        for (const auto& item : batch) {
+            execute_on_vm(base, L_vm, item);
+        }
+        return rc;
     }
 
+    // Drain queued scripts BEFORE original step so task_defer schedules them in this frame
     install_executor_env(base, L_vm);
-
     std::deque<PendingScript> batch;
     {
         std::lock_guard<std::mutex> lk(g_queue_mtx);
@@ -297,7 +309,7 @@ int hooked_whsj_step(void* job, void* stats) {
         execute_on_vm(base, L_vm, item);
     }
 
-    return rc;
+    return g_orig_whsj_step ? g_orig_whsj_step(job, stats) : 1;
 }
 
 void install_whsj_vtable_hook(uintptr_t base, void* job) {
@@ -422,7 +434,8 @@ void monitor_loop() {
             stall_ticks = 0;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        const int sleep_ms = (!is_attached() || pending_count > 0) ? 50 : 250;
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
     }
 }
 

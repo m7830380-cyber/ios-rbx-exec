@@ -337,13 +337,15 @@ int c_newcclosure_cont(lua_State* L, int /*status*/) {
 }
 
 int c_newcclosure_trampoline(lua_State* L) {
-    const int nargs = lua_gettop(L);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
+    const uint16_t saved_bc = L->baseCcalls;
+    L->baseCcalls++;
     luaD_call(L, L->base, LUA_MULTRET);
     if (L->status == LUA_YIELD || L->status == LUA_BREAK) {
         return -1;
     }
+    L->baseCcalls = saved_bc;
     return lua_gettop(L);
 }
 
@@ -446,6 +448,10 @@ int l_clonefunction(lua_State* L) {
     return 1;
 }
 
+int hook_c_cont(lua_State* L, int /*status*/) {
+    return lua_gettop(L);
+}
+
 int hook_c_trampoline(lua_State* L) {
     const int nargs = lua_gettop(L);
     Closure* cur = clvalue(L->ci->func);
@@ -456,7 +462,13 @@ int hook_c_trampoline(lua_State* L) {
         lua_remove(L, -2);
         if (lua_isfunction(L, -1)) {
             lua_insert(L, 1);
-            lua_call(L, nargs, LUA_MULTRET);
+            const uint16_t saved_bc = L->baseCcalls;
+            L->baseCcalls++;
+            luaD_call(L, L->base, LUA_MULTRET);
+            if (L->status == LUA_YIELD || L->status == LUA_BREAK) {
+                return -1;
+            }
+            L->baseCcalls = saved_bc;
             return lua_gettop(L);
         }
     }
@@ -574,7 +586,7 @@ int l_hookfunction(lua_State* L) {
         lua_pop(L, 1);
 
         if (old_cl->isC) {
-            old_cl->c.cont = nullptr;
+            old_cl->c.cont = hook_c_cont;
             old_cl->c.f = hook_c_trampoline;
             for (int i = 1; i <= old_nup; ++i) {
                 lua_pushnil(L);
@@ -702,7 +714,7 @@ bool test_gc_visitor(void* ctx_ptr, lua_Page* /*page*/, GCObject* gco) {
     auto* ctx = static_cast<TestGcCtx*>(ctx_ptr);
     const uint8_t tt = gco->gch.tt;
     if (tt != 0 && tt < 16 && (ctx->tt_mask & (1u << tt)) != 0) {
-        if (ctx->gcstate >= GCSsweepstring) {
+        if (ctx->gcstate >= GCSsweep) {
             const uint8_t m = gco->gch.marked;
             if ((m & ctx->otherwhite) != 0 && (m & bitmask(FIXEDBIT)) == 0) {
                 return false;
@@ -726,7 +738,6 @@ int l_getgc(lua_State* L) {
     int idx = 1;
     for (const auto& [gco, tt] : ctx.items) {
         lua_checkstack(L, 2);
-        setobj2s(L, L->top, reinterpret_cast<TValue*>(0)); // overwritten below
         L->top->value.gc = gco;
         L->top->tt = tt;
         L->top++;
@@ -888,14 +899,28 @@ int l_debug_getproto(lua_State* L) {
         return 1;
     }
     Proto* sub = p->p[idx - 1];
-    Closure* sub_cl = luaF_newLclosure(L, sub->nups, cl->env, sub);
     if (active) {
         lua_newtable(L);
-        push_closure_obj(L, sub_cl);
-        lua_rawseti(L, -2, 1);
-    } else {
-        push_closure_obj(L, sub_cl);
+        TestGcCtx ctx;
+        ctx.tt_mask = (1u << LUA_TFUNCTION);
+        ctx.gcstate = L->global->gcstate;
+        ctx.otherwhite = otherwhite(L->global);
+        const size_t saved_thresh = L->global->GCthreshold;
+        L->global->GCthreshold = SIZE_MAX;
+        luaM_visitgco(L, &ctx, test_gc_visitor);
+        int out_idx = 1;
+        for (const auto& [gco, tt] : ctx.items) {
+            Closure* fn_cl = reinterpret_cast<Closure*>(gco);
+            if (!fn_cl->isC && fn_cl->l.p == sub) {
+                push_closure_obj(L, fn_cl);
+                lua_rawseti(L, -2, out_idx++);
+            }
+        }
+        L->global->GCthreshold = saved_thresh;
+        return 1;
     }
+    Closure* sub_cl = luaF_newLclosure(L, sub->nups, cl->env, sub);
+    push_closure_obj(L, sub_cl);
     return 1;
 }
 

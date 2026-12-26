@@ -84,6 +84,8 @@ std::once_flag         g_vtable_init_once;
 std::mutex                 g_queue_mtx;
 std::deque<PendingScript>  g_script_queue;
 std::unordered_set<void*>  g_seen_script_contexts;
+std::mutex                 g_tp_queue_mtx;
+std::vector<std::string>   g_teleport_queue;
 
 os_log_t log_handle() {
     static os_log_t log = os_log_create("com.alterror.runtime", "Alterror");
@@ -288,6 +290,19 @@ int hooked_whsj_step(void* job, void* stats) {
         load_autoexec_scripts();
         const int rc = g_orig_whsj_step ? g_orig_whsj_step(job, stats) : 1;
         install_executor_env(base, L_vm);
+        if (is_game_datamodel(base, L_vm)) {
+            std::vector<std::string> tp_scripts;
+            {
+                std::lock_guard<std::mutex> tp_lk(g_tp_queue_mtx);
+                if (!g_teleport_queue.empty()) {
+                    tp_scripts.swap(g_teleport_queue);
+                }
+            }
+            for (size_t i = 0; i < tp_scripts.size(); ++i) {
+                enqueue_script(std::move(tp_scripts[i]),
+                               "@alterror_teleport_" + std::to_string(i + 1));
+            }
+        }
         std::deque<PendingScript> batch;
         {
             std::lock_guard<std::mutex> lk(g_queue_mtx);
@@ -598,6 +613,16 @@ void enqueue_script(std::string source, std::string chunk_name) {
                           ", steps=" + std::to_string(g_step_count.load(std::memory_order_relaxed)) + ")";
         rbx_log(1, msg.c_str());
     }
+}
+
+void enqueue_teleport_script(std::string source) {
+    std::lock_guard<std::mutex> lk(g_tp_queue_mtx);
+    g_teleport_queue.push_back(std::move(source));
+}
+
+void clear_teleport_queue() {
+    std::lock_guard<std::mutex> lk(g_tp_queue_mtx);
+    g_teleport_queue.clear();
 }
 
 bool is_attached() {

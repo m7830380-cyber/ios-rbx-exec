@@ -3,6 +3,7 @@
 #include "decompiler.hpp"
 #include "init_scripts.hpp"
 #include "offsets.hpp"
+#include "runtime.hpp"
 
 #include "Luau/Bytecode.h"
 #include "Luau/BytecodeUtils.h"
@@ -4161,7 +4162,7 @@ int l_getsignalwhitelist(lua_State* L) {
     return 1;
 }
 
-// Checks Primitive physics network ownership against LocalPlayer's peerId (fallback ReceiveAge < 0).
+// Physics network ownership check against LocalPlayer's peerId (fallback ReceiveAge < 0).
 int l_isnetworkowner_raw(lua_State* L) {
     if (!g_api.base || !is_userdata_type(L, 1, "Instance")) {
         g_api.pushboolean(L, 0);
@@ -4211,6 +4212,231 @@ int l_isnetworkowner_raw(lua_State* L) {
         g_api.base, rbx::offsets::network::get_receive_age)(prim);
     g_api.pushboolean(L, age < 0.0f ? 1 : 0);
     return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Teleport Queue & Parallel Luau (Actor) Execution
+// ---------------------------------------------------------------------------
+
+int l_queue_on_teleport(lua_State* L) {
+    if (g_api.gettop(L) < 1 || !g_api.isstring(L, 1)) {
+        if (g_api.error) {
+            g_api.pushstring(L, "queue_on_teleport expects a string");
+            g_api.error(L);
+        }
+        return 0;
+    }
+    enqueue_teleport_script(to_std_string(L, 1));
+    return 0;
+}
+
+int l_clearteleportqueue(lua_State* /*L*/) {
+    clear_teleport_queue();
+    return 0;
+}
+
+bool is_instance_of_class(void* inst, const char* class_name) noexcept {
+    if (!inst || !class_name) return false;
+    if ((reinterpret_cast<uintptr_t>(inst) & (sizeof(uintptr_t) - 1)) != 0) return false;
+    const void* cd = *reinterpret_cast<const void* const*>(
+        reinterpret_cast<uintptr_t>(inst) + rbx::offsets::instance::class_desc);
+    for (int depth = 0; cd && depth < 32; ++depth) {
+        if ((reinterpret_cast<uintptr_t>(cd) & (sizeof(uintptr_t) - 1)) != 0) break;
+        const std::string name = safe_descriptor_name(cd);
+        if (name == class_name) return true;
+        cd = *reinterpret_cast<const void* const*>(
+            reinterpret_cast<uintptr_t>(cd) + rbx::offsets::reflection::cd_parent);
+    }
+    return false;
+}
+
+void push_value_across_vms(lua_State* src, int idx, lua_State* dst, bool same_global) {
+    const int tt = g_api.type(src, idx);
+    if (tt == LUA_TBOOLEAN) {
+        g_api.pushboolean(dst, g_api.toboolean(src, idx) ? 1 : 0);
+    } else if (tt == LUA_TNUMBER) {
+        g_api.pushnumber(dst, g_api.tonumberx(src, idx, nullptr));
+    } else if (tt == LUA_TSTRING) {
+        size_t len = 0;
+        const char* s = g_api.tolstring(src, idx, &len);
+        g_api.pushlstring(dst, s ? s : "", len);
+    } else if (same_global && tt != LUA_TNONE) {
+        if (const uint8_t* tv = stack_tvalue_at(src, idx)) {
+            push_raw_tvalue(dst, tv);
+            return;
+        }
+        g_api.pushnil(dst);
+    } else {
+        g_api.pushnil(dst);
+    }
+}
+
+void spawn_code_on_thread(lua_State* caller_L, lua_State* target_L,
+                          const std::string& code, const char* chunk_name,
+                          int first_extra_arg) {
+    std::string bytecode;
+    if (!compile_luau(code, bytecode)) {
+        if (g_api.error) {
+            push_std_string(caller_L, bytecode);
+            g_api.error(caller_L);
+        }
+        return;
+    }
+
+    alterror::install_executor_env(g_api.base, target_L);
+
+    const int saved_top = g_api.gettop(target_L);
+    lua_State* T = g_api.newthread(target_L);
+    if (!T) {
+        g_api.settop(target_L, saved_top);
+        if (g_api.error) {
+            g_api.pushstring(caller_L, "failed to create execution thread");
+            g_api.error(caller_L);
+        }
+        return;
+    }
+
+    const uintptr_t es = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(T) + rbx::offsets::extraspace::lua_state_off);
+    if (es) {
+        *reinterpret_cast<int32_t*>(es + rbx::offsets::extraspace::identity) =
+            static_cast<int32_t>(rbx::offsets::identity::executor_level);
+        *reinterpret_cast<uint64_t*>(es + rbx::offsets::extraspace::capabilities) =
+            rbx::offsets::identity::executor_caps;
+    }
+    alterror::apply_executor_thread_env(g_api.base, T);
+
+    if (alterror::load_luau_bytecode(g_api.base, T, chunk_name, bytecode.data(), bytecode.size()) != 0) {
+        const std::string err = to_std_string(T, -1);
+        g_api.settop(target_L, saved_top);
+        if (g_api.error) {
+            push_std_string(caller_L, err.empty() ? "luau_load failed" : err);
+            g_api.error(caller_L);
+        }
+        return;
+    }
+    alterror::apply_executor_env(g_api.base, T);
+
+    const uintptr_t src_global = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(caller_L) + rbx_struct::state_global);
+    const uintptr_t dst_global = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(T) + rbx_struct::state_global);
+    const bool same_global = (src_global != 0 && src_global == dst_global);
+
+    const int caller_top = g_api.gettop(caller_L);
+    for (int i = first_extra_arg; i <= caller_top; ++i) {
+        push_value_across_vms(caller_L, i, T, same_global);
+    }
+
+    using TaskSpawnFn = int (*)(lua_State*);
+    auto* p_task_spawn = resolve<TaskSpawnFn>(g_api.base, rbx::offsets::luau::task_spawn);
+    auto* p_task_defer = resolve<TaskSpawnFn>(g_api.base, rbx::offsets::luau::task_defer);
+    if (p_task_spawn) {
+        p_task_spawn(T);
+    } else if (p_task_defer) {
+        p_task_defer(T);
+    }
+    g_api.settop(target_L, saved_top);
+}
+
+int l_isparallel(lua_State* L) {
+    if (!g_api.base) {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
+    using GetGsFn = void* (*)(lua_State*);
+    using GetScFn = void* (*)(lua_State*);
+    void* gs = resolve<GetGsFn>(g_api.base, rbx::offsets::actor::get_global_state_ptr)(L);
+    if (!gs || (reinterpret_cast<uintptr_t>(gs) & (sizeof(uintptr_t) - 1)) != 0) {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
+    const bool is_actor_vm = (*reinterpret_cast<const uint8_t*>(
+        reinterpret_cast<uintptr_t>(gs) + rbx::offsets::actor::gs_is_actor_vm) & 1u) != 0;
+    if (!is_actor_vm) {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
+    void* sc = resolve<GetScFn>(g_api.base, rbx::offsets::script_context::get_from_state)(L);
+    if (!sc || (reinterpret_cast<uintptr_t>(sc) & (sizeof(uintptr_t) - 1)) != 0) {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
+    void* par = *reinterpret_cast<void* const*>(
+        reinterpret_cast<uintptr_t>(sc) + rbx::offsets::actor::sc_parallel_ptr);
+    const bool in_parallel = par && (reinterpret_cast<uintptr_t>(par) & (sizeof(uintptr_t) - 1)) == 0 &&
+                             (*reinterpret_cast<const uint8_t*>(
+                                 reinterpret_cast<uintptr_t>(par) + rbx::offsets::actor::parallel_running_off) & 1u) != 0;
+    g_api.pushboolean(L, in_parallel ? 1 : 0);
+    return 1;
+}
+
+int l_run_on_actor(lua_State* L) {
+    if (!g_api.base || g_api.gettop(L) < 2 || !is_userdata_type(L, 1, "Instance") || !g_api.isstring(L, 2)) {
+        if (g_api.error) {
+            g_api.pushstring(L, "run_on_actor expects (Actor, string, ...)");
+            g_api.error(L);
+        }
+        return 0;
+    }
+    void* ud = g_api.touserdata(L, 1);
+    void* actor_inst = ud ? *reinterpret_cast<void* const*>(ud) : nullptr;
+    if (!is_instance_of_class(actor_inst, "Actor")) {
+        if (g_api.error) {
+            g_api.pushstring(L, "run_on_actor argument #1 must be an Actor");
+            g_api.error(L);
+        }
+        return 0;
+    }
+
+    using GetScFn = void* (*)(lua_State*);
+    void* sc = resolve<GetScFn>(g_api.base, rbx::offsets::script_context::get_from_state)(L);
+    if (!sc) {
+        if (g_api.error) {
+            g_api.pushstring(L, "ScriptContext unavailable");
+            g_api.error(L);
+        }
+        return 0;
+    }
+
+    using GetActorLuaStateFn = lua_State* (*)(void*, const uint32_t*, void**);
+    const uint32_t actor_vm_identity = 2; // stateIndex 0 (client Actor VM shared with LocalScripts)
+    void* actor_arg = actor_inst;
+    lua_State* L_actor = resolve<GetActorLuaStateFn>(
+        g_api.base, rbx::offsets::actor::get_actor_lua_state)(sc, &actor_vm_identity, &actor_arg);
+    if (!L_actor) {
+        if (g_api.error) {
+            g_api.pushstring(L, "failed to acquire Actor Lua state");
+            g_api.error(L);
+        }
+        return 0;
+    }
+
+    const std::string code = to_std_string(L, 2);
+    spawn_code_on_thread(L, L_actor, code, "@alterror_actor", 3);
+    return 0;
+}
+
+int l_run_on_thread(lua_State* L) {
+    if (!g_api.base || g_api.gettop(L) < 2 || g_api.type(L, 1) != LUA_TTHREAD || !g_api.isstring(L, 2)) {
+        if (g_api.error) {
+            g_api.pushstring(L, "run_on_thread expects (thread, string, ...)");
+            g_api.error(L);
+        }
+        return 0;
+    }
+    const uint8_t* tv = stack_tvalue_at(L, 1);
+    lua_State* target_L = tv ? *reinterpret_cast<lua_State* const*>(tv) : nullptr;
+    if (!target_L) {
+        if (g_api.error) {
+            g_api.pushstring(L, "invalid thread");
+            g_api.error(L);
+        }
+        return 0;
+    }
+    const std::string code = to_std_string(L, 2);
+    spawn_code_on_thread(L, target_L, code, "@alterror_thread", 3);
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -4529,6 +4755,14 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "setclipboard", l_setclipboard);
     register_fn(L_vm, -1, "setrbxclipboard", l_setclipboard);
     register_fn(L_vm, -1, "messagebox", l_messagebox);
+    register_fn(L_vm, -1, "queue_on_teleport", l_queue_on_teleport);
+    register_fn(L_vm, -1, "queueonteleport", l_queue_on_teleport);
+    register_fn(L_vm, -1, "clearteleportqueue", l_clearteleportqueue);
+    register_fn(L_vm, -1, "clear_teleport_queue", l_clearteleportqueue);
+    register_fn(L_vm, -1, "isparallel", l_isparallel);
+    register_fn(L_vm, -1, "checkparallel", l_isparallel);
+    register_fn(L_vm, -1, "run_on_actor", l_run_on_actor);
+    register_fn(L_vm, -1, "run_on_thread", l_run_on_thread);
     register_fn(L_vm, -1, "rconsoleprint", l_rconsoleprint);
     register_fn(L_vm, -1, "rconsolewarn", l_rconsolewarn);
     register_fn(L_vm, -1, "rconsoleerr", l_rconsoleerr);
@@ -4632,6 +4866,31 @@ bool bc_read_varint(const char* data, size_t size, size_t& pos, uint32_t& out) n
 }
 
 } // namespace
+
+bool is_game_datamodel(uintptr_t base, void* L_vm) {
+    if (!base || !L_vm) return false;
+    init_api(base);
+    const int saved_top = g_api.gettop(L_vm);
+    g_api.rawgetfield(L_vm, LUA_GLOBALSINDEX, "game");
+    if (g_api.type(L_vm, -1) != LUA_TUSERDATA) {
+        g_api.settop(L_vm, saved_top);
+        return false;
+    }
+    auto get_dm_name = [](lua_State* L) -> int {
+        g_api.getfield(L, 1, "Name");
+        return 1;
+    };
+    g_api.pushcclosurek(L_vm, get_dm_name, nullptr, 0, nullptr);
+    g_api.insert(L_vm, -2); // [fn, game]
+    bool is_game = true;
+    if (safe_pcall(L_vm, 1, 1, 0) == 0 && g_api.type(L_vm, -1) == LUA_TSTRING) {
+        if (to_std_string(L_vm, -1) == "LuaApp") {
+            is_game = false;
+        }
+    }
+    g_api.settop(L_vm, saved_top);
+    return is_game;
+}
 
 int load_luau_bytecode(uintptr_t base, void* L, const char* chunk, const char* data, size_t size) {
     if (!base || !L || !data || size < 2) return 1;

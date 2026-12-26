@@ -217,6 +217,17 @@ namespace network {
     inline constexpr size_t    player_peer_id     = 0x788;     // Player + 0x788 -> uint32_t peerId
 }
 
+namespace actor {
+    inline constexpr uintptr_t vm_facet             = 0x2350cc4; // void* VmCollectionFacet*(ScriptContext*) (sc + 0x180)
+    inline constexpr uintptr_t get_actor_lua_state  = 0x2415d18; // lua_State*(ScriptContext*, const uint32_t* id, void** actor_ptr)
+    inline constexpr uintptr_t get_global_state_ptr = 0x2484534; // GlobalState*(lua_State*) (es->shared + 0x30)
+    inline constexpr size_t    gs_is_actor_vm       = 0x228;     // uint8_t bit 0 = belongs to Actor VM
+    inline constexpr size_t    sc_parallel_ptr      = 0xf8;      // ScriptContext + 0xf8 -> parallel state ptr
+    inline constexpr size_t    parallel_running_off = 0x555;     // uint8_t bit 0 = currently desynchronized / parallel
+    inline constexpr size_t    vm_actor_vec         = 0x50;      // VmCollectionFacet + 0x50 -> GlobalState* vector
+    inline constexpr size_t    vm_actor_guard       = 0x778;     // VmCollectionFacet + 0x778 -> ActorVmStatesGuard mutex
+}
+
 inline uintptr_t deobfuscate_lua_state(uintptr_t global_state) noexcept {
     const uintptr_t ptr_addr = global_state + script_context::gs_lua_state;
     const uint32_t lo = *reinterpret_cast<const uint32_t*>(ptr_addr) - static_cast<uint32_t>(ptr_addr);

@@ -2286,6 +2286,78 @@ int l_replicatesignal_host(lua_State* L) {
     return 0;
 }
 
+std::vector<std::string> g_host_tp_queue;
+
+int l_queue_on_teleport_host(lua_State* L) {
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    g_host_tp_queue.emplace_back(s, len);
+    return 0;
+}
+
+int l_clearteleportqueue_host(lua_State* /*L*/) {
+    g_host_tp_queue.clear();
+    return 0;
+}
+
+int l_take_tp_queue_host(lua_State* L) {
+    lua_newtable(L);
+    for (size_t i = 0; i < g_host_tp_queue.size(); ++i) {
+        lua_pushlstring(L, g_host_tp_queue[i].data(), g_host_tp_queue[i].size());
+        lua_rawseti(L, -2, static_cast<int>(i + 1));
+    }
+    g_host_tp_queue.clear();
+    return 1;
+}
+
+int l_run_on_actor_host(lua_State* L) {
+    if (lua_gettop(L) < 2 || lua_type(L, 1) != LUA_TUSERDATA) {
+        luaL_error(L, "run_on_actor expects (Actor, string, ...)");
+    }
+    lua_getfield(L, 1, "ClassName");
+    const char* cls = lua_tostring(L, -1);
+    const bool is_actor = (cls && std::strcmp(cls, "Actor") == 0);
+    lua_pop(L, 1);
+    if (!is_actor) {
+        luaL_error(L, "run_on_actor argument #1 must be an Actor");
+    }
+    size_t len = 0;
+    const char* code = luaL_checklstring(L, 2, &len);
+    std::string err;
+    if (!compile_and_load(L, std::string(code, len), "@actor", err)) {
+        luaL_error(L, "%s", err.c_str());
+    }
+    apply_env(L);
+    const int nargs = lua_gettop(L) - 3;
+    for (int i = 0; i < nargs; ++i) {
+        lua_pushvalue(L, 3 + i);
+    }
+    lua_call(L, nargs, 0);
+    return 0;
+}
+
+int l_run_on_thread_host(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TTHREAD);
+    size_t len = 0;
+    const char* code = luaL_checklstring(L, 2, &len);
+    std::string err;
+    if (!compile_and_load(L, std::string(code, len), "@thread", err)) {
+        luaL_error(L, "%s", err.c_str());
+    }
+    apply_env(L);
+    const int nargs = lua_gettop(L) - 3;
+    for (int i = 0; i < nargs; ++i) {
+        lua_pushvalue(L, 3 + i);
+    }
+    lua_call(L, nargs, 0);
+    return 0;
+}
+
+int l_isparallel_host(lua_State* L) {
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
 void install_mock_roblox_env(lua_State* L) {
     static const char kMockRobloxLua[] = R"LUA(
         local instances = {}
@@ -2560,8 +2632,27 @@ void install_mock_roblox_env(lua_State* L) {
         Vector3 = { new = function(x, y, z) return { X = x or 0, Y = y or 0, Z = z or 0 } end }
         CFrame = { new = function(x, y, z) return { X = x or 0, Y = y or 0, Z = z or 0 } end }
         Color3 = { new = function(r, g, b) return { R = r or 0, G = g or 0, B = b or 0 } end }
+        local kc_items = {
+            Unknown = { Name = "Unknown", Value = 0 },
+            Backspace = { Name = "Backspace", Value = 8 },
+            Tab = { Name = "Tab", Value = 9 },
+            Return = { Name = "Return", Value = 13 },
+            LeftShift = { Name = "LeftShift", Value = 304 },
+            Space = { Name = "Space", Value = 32 },
+            A = { Name = "A", Value = 97 },
+            E = { Name = "E", Value = 101 },
+            W = { Name = "W", Value = 119 },
+        }
+        kc_items.GetEnumItems = function()
+            local list = {}
+            for k, v in pairs(kc_items) do
+                if type(v) == "table" then table.insert(list, v) end
+            end
+            return list
+        end
         Enum = {
             AssetFetchStatus = { Success = 1, Failure = 2, Loading = 0 },
+            KeyCode = kc_items,
             RenderPriority = {
                 First = { Value = 0 },
                 Input = { Value = 100 },
@@ -2586,6 +2677,22 @@ void install_mock_roblox_env(lua_State* L) {
         local hs = make_instance("HttpService", game)
         hs.Name = "HttpService"
         hs.GenerateGUID = function() return "12345678-1234-4123-8123-123456789abc" end
+        local vim = make_instance("VirtualInputManager", game)
+        vim.Name = "VirtualInputManager"
+        local vim_raw = get_raw(vim)
+        vim_raw._events = {}
+        vim_raw.SendKeyEvent = function(_, pressed, keyCode, repeated, lc)
+            table.insert(vim_raw._events, { "key", pressed, keyCode and keyCode.Name or tostring(keyCode), repeated })
+        end
+        vim_raw.SendMouseButtonEvent = function(_, x, y, btn, down, lc, rep)
+            table.insert(vim_raw._events, { "mousebtn", x, y, btn, down, rep })
+        end
+        vim_raw.SendMouseMoveEvent = function(_, x, y, lc)
+            table.insert(vim_raw._events, { "mousemove", x, y })
+        end
+        vim_raw.SendMouseWheelEvent = function(_, x, y, fwd, lc)
+            table.insert(vim_raw._events, { "mousewheel", x, y, fwd })
+        end
         local cg = make_instance("CoreGui", game)
         local rg = make_instance("Folder", cg); rg.Name = "RobloxGui"
         local mods = make_instance("Folder", rg); mods.Name = "Modules"
@@ -2846,6 +2953,15 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "dumpstring", l_getscriptbytecode);
     reg_fn(L, -1, "decompile", l_decompile_host);
     reg_fn(L, -1, "replicatesignal", l_replicatesignal_host);
+    reg_fn(L, -1, "queue_on_teleport", l_queue_on_teleport_host);
+    reg_fn(L, -1, "queueonteleport", l_queue_on_teleport_host);
+    reg_fn(L, -1, "clearteleportqueue", l_clearteleportqueue_host);
+    reg_fn(L, -1, "clear_teleport_queue", l_clearteleportqueue_host);
+    reg_fn(L, -1, "__mock_take_tp_queue", l_take_tp_queue_host);
+    reg_fn(L, -1, "isparallel", l_isparallel_host);
+    reg_fn(L, -1, "checkparallel", l_isparallel_host);
+    reg_fn(L, -1, "run_on_actor", l_run_on_actor_host);
+    reg_fn(L, -1, "run_on_thread", l_run_on_thread_host);
     reg_fn(L, -1, "__alterror_httpget", l_httpget_mock);
     reg_fn(L, -1, "__alterror_httppost", l_noop);
     reg_fn(L, -1, "request", l_request);
@@ -3159,6 +3275,63 @@ int main(int argc, char** argv) {
             local bindable = Instance.new("BindableEvent")
             assert(pcall(replicatesignal, bindable.Event) == false, "replicatesignal should error on non-replicable BindableEvent.Event")
             bindable:Destroy()
+
+            -- teleport queue persistence / clear tests
+            clearteleportqueue()
+            queue_on_teleport("return 'a'")
+            queueonteleport("return 'b'")
+            local drained1 = __mock_take_tp_queue()
+            assert(#drained1 == 2 and drained1[1] == "return 'a'" and drained1[2] == "return 'b'", "queue_on_teleport drain mismatch")
+            assert(#__mock_take_tp_queue() == 0, "teleport queue was not cleared on drain")
+            queue_on_teleport("return 'c'")
+            clear_teleport_queue()
+            assert(#__mock_take_tp_queue() == 0, "clearteleportqueue did not clear queue")
+
+            -- Parallel Luau / Actor API tests
+            assert(isparallel() == false and checkparallel() == false, "expected isparallel() == false on main thread")
+            local act = Instance.new("Actor", workspace)
+            local actors = getactors()
+            local found_act = false
+            for _, a in ipairs(actors) do
+                if a == act then found_act = true end
+            end
+            assert(found_act, "getactors() did not return created Actor")
+            getgenv().__actor_hit = nil
+            run_on_actor(act, "local x = ...; getgenv().__actor_hit = x", 42)
+            assert(getgenv().__actor_hit == 42, "run_on_actor did not forward arguments")
+            assert(pcall(run_on_actor, workspace, "return 1") == false, "run_on_actor accepted non-Actor")
+            local co = coroutine.create(function() end)
+            getgenv().__thread_hit = nil
+            run_on_thread(co, "local s = ...; getgenv().__thread_hit = s", "ok")
+            assert(getgenv().__thread_hit == "ok", "run_on_thread did not execute with args")
+            act:Destroy()
+
+            -- VirtualInputManager desktop input API tests
+            local vim = game:GetService("VirtualInputManager")
+            table.clear(vim._events)
+            mousemoveabs(120, 240)
+            mousemoverel(10, -20)
+            mouse1click()
+            mouse2press()
+            mouse2release()
+            mousescroll(1)
+            mousescroll(-1)
+            keypress(0x41)
+            keyrelease(0x41)
+            keytap(0x20)
+            assert(#vim._events == 12, "expected 12 VirtualInputManager events, got " .. tostring(#vim._events))
+            assert(vim._events[1][1] == "mousemove" and vim._events[1][2] == 120 and vim._events[1][3] == 240)
+            assert(vim._events[2][1] == "mousemove" and vim._events[2][2] == 130 and vim._events[2][3] == 220)
+            assert(vim._events[3][1] == "mousebtn" and vim._events[3][4] == 0 and vim._events[3][5] == true)
+            assert(vim._events[4][1] == "mousebtn" and vim._events[4][4] == 0 and vim._events[4][5] == false)
+            assert(vim._events[5][1] == "mousebtn" and vim._events[5][4] == 1 and vim._events[5][5] == true)
+            assert(vim._events[6][1] == "mousebtn" and vim._events[6][4] == 1 and vim._events[6][5] == false)
+            assert(vim._events[7][1] == "mousewheel" and vim._events[7][4] == true)
+            assert(vim._events[8][1] == "mousewheel" and vim._events[8][4] == false)
+            assert(vim._events[9][1] == "key" and vim._events[9][2] == true and vim._events[9][3] == "A")
+            assert(vim._events[10][1] == "key" and vim._events[10][2] == false and vim._events[10][3] == "A")
+            assert(vim._events[11][1] == "key" and vim._events[11][2] == true and vim._events[11][3] == "Space")
+            assert(vim._events[12][1] == "key" and vim._events[12][2] == false and vim._events[12][3] == "Space")
         )LUA";
         g_thread_ids[exec_L] = 8;
         std::string fx_err;

@@ -196,16 +196,207 @@ if not genv.setfpscap then
         return _fps_cap
     end
 end
-local teleport_queue = {}
-genv.queue_on_teleport = function(code)
-    assert(type(code) == "string", "queue_on_teleport expects a string")
-    table.insert(teleport_queue, code)
+if not genv.queue_on_teleport then
+    local teleport_queue = {}
+    genv.queue_on_teleport = function(code)
+        assert(type(code) == "string", "queue_on_teleport expects a string")
+        table.insert(teleport_queue, code)
+    end
+    genv.queueonteleport = genv.queue_on_teleport
+    genv.clearteleportqueue = function()
+        table.clear(teleport_queue)
+    end
+    genv.clear_teleport_queue = genv.clearteleportqueue
 end
-genv.queueonteleport = genv.queue_on_teleport
-genv.clearteleportqueue = function()
-    table.clear(teleport_queue)
+
+-- Actor enumeration
+genv.getactors = function()
+    local out = {}
+    local seen = {}
+    local function try_add(v)
+        if seen[v] or typeof(v) ~= "Instance" then return end
+        local ok, is_actor = pcall(function() return v:IsA("Actor") end)
+        if ok and is_actor then
+            seen[v] = true
+            table.insert(out, v)
+        end
+    end
+    local ok_desc, descs = pcall(function() return game:GetDescendants() end)
+    if ok_desc and type(descs) == "table" then
+        for _, v in ipairs(descs) do
+            try_add(v)
+        end
+    end
+    if type(getinstances) == "function" then
+        for _, v in ipairs(getinstances()) do
+            try_add(v)
+        end
+    end
+    return out
 end
-genv.clear_teleport_queue = genv.clearteleportqueue
+
+if type(genv.isparallel) == "function" and type(genv.checkparallel) ~= "function" then
+    genv.checkparallel = genv.isparallel
+end
+
+-- Input emulation via VirtualInputManager
+do
+    local cursor_x, cursor_y
+    local function ensure_cursor()
+        if cursor_x ~= nil and cursor_y ~= nil then return end
+        local ok, cam = pcall(function() return workspace.CurrentCamera end)
+        if ok and cam then
+            local ok_vp, vp = pcall(function() return cam.ViewportSize end)
+            if ok_vp and vp and type(vp.X) == "number" and type(vp.Y) == "number" then
+                cursor_x = math.floor(vp.X * 0.5)
+                cursor_y = math.floor(vp.Y * 0.5)
+                return
+            end
+        end
+        cursor_x = 0
+        cursor_y = 0
+    end
+
+    local function get_vim()
+        local ok, vim = pcall(function() return game:GetService("VirtualInputManager") end)
+        return ok and vim or nil
+    end
+
+    local vk_names = {
+        [0x08] = "Backspace", [0x09] = "Tab", [0x0D] = "Return",
+        [0x10] = "LeftShift", [0x11] = "LeftControl", [0x12] = "LeftAlt",
+        [0x13] = "Pause", [0x14] = "CapsLock", [0x1B] = "Escape",
+        [0x20] = "Space", [0x21] = "PageUp", [0x22] = "PageDown",
+        [0x23] = "End", [0x24] = "Home", [0x25] = "Left",
+        [0x26] = "Up", [0x27] = "Right", [0x28] = "Down",
+        [0x2D] = "Insert", [0x2E] = "Delete",
+        [0x30] = "Zero", [0x31] = "One", [0x32] = "Two", [0x33] = "Three", [0x34] = "Four",
+        [0x35] = "Five", [0x36] = "Six", [0x37] = "Seven", [0x38] = "Eight", [0x39] = "Nine",
+        [0x60] = "KeypadZero", [0x61] = "KeypadOne", [0x62] = "KeypadTwo",
+        [0x63] = "KeypadThree", [0x64] = "KeypadFour", [0x65] = "KeypadFive",
+        [0x66] = "KeypadSix", [0x67] = "KeypadSeven", [0x68] = "KeypadEight",
+        [0x69] = "KeypadNine",
+        [0xA0] = "LeftShift", [0xA1] = "RightShift",
+        [0xA2] = "LeftControl", [0xA3] = "RightControl",
+        [0xA4] = "LeftAlt", [0xA5] = "RightAlt",
+        [0xBA] = "Semicolon", [0xBB] = "Equals", [0xBC] = "Comma",
+        [0xBD] = "Minus", [0xBE] = "Period", [0xBF] = "Slash",
+        [0xC0] = "Backquote", [0xDB] = "LeftBracket", [0xDC] = "BackSlash",
+        [0xDD] = "RightBracket", [0xDE] = "Quote",
+    }
+    for code = 0x41, 0x5A do
+        vk_names[code] = string.char(code)
+    end
+    for idx = 1, 12 do
+        vk_names[0x6F + idx] = "F" .. tostring(idx)
+    end
+
+    local function resolve_keycode(key)
+        local ok_kc, kc_enum = pcall(function() return Enum and Enum.KeyCode end)
+        if not ok_kc or not kc_enum then return key end
+        if typeof(key) == "EnumItem" then
+            return key
+        end
+        if type(key) == "string" then
+            local ok, item = pcall(function() return kc_enum[key] end)
+            return (ok and item) or kc_enum.Unknown
+        end
+        if type(key) == "number" then
+            local vk_name = vk_names[key]
+            if vk_name then
+                local ok, item = pcall(function() return kc_enum[vk_name] end)
+                if ok and item then return item end
+            end
+            local ok_list, items = pcall(function() return kc_enum:GetEnumItems() end)
+            if ok_list and type(items) == "table" then
+                for _, item in ipairs(items) do
+                    if item.Value == key then return item end
+                end
+            end
+        end
+        return kc_enum.Unknown
+    end
+
+    genv.keypress = function(key)
+        local vim = get_vim()
+        if vim then
+            pcall(function() vim:SendKeyEvent(true, resolve_keycode(key), false, game) end)
+        end
+    end
+    genv.keyrelease = function(key)
+        local vim = get_vim()
+        if vim then
+            pcall(function() vim:SendKeyEvent(false, resolve_keycode(key), false, game) end)
+        end
+    end
+    genv.keytap = function(key)
+        genv.keypress(key)
+        genv.keyrelease(key)
+    end
+    genv.keyclick = genv.keytap
+
+    genv.mousemoveabs = function(x, y)
+        ensure_cursor()
+        cursor_x = tonumber(x) or cursor_x
+        cursor_y = tonumber(y) or cursor_y
+        local vim = get_vim()
+        if vim then
+            pcall(function() vim:SendMouseMoveEvent(cursor_x, cursor_y, game) end)
+        end
+    end
+    genv.mousemoverel = function(dx, dy)
+        ensure_cursor()
+        cursor_x = cursor_x + (tonumber(dx) or 0)
+        cursor_y = cursor_y + (tonumber(dy) or 0)
+        local vim = get_vim()
+        if vim then
+            pcall(function() vim:SendMouseMoveEvent(cursor_x, cursor_y, game) end)
+        end
+    end
+    genv.mouse1press = function()
+        ensure_cursor()
+        local vim = get_vim()
+        if vim then
+            pcall(function() vim:SendMouseButtonEvent(cursor_x, cursor_y, 0, true, game, 1) end)
+        end
+    end
+    genv.mouse1release = function()
+        ensure_cursor()
+        local vim = get_vim()
+        if vim then
+            pcall(function() vim:SendMouseButtonEvent(cursor_x, cursor_y, 0, false, game, 1) end)
+        end
+    end
+    genv.mouse1click = function()
+        genv.mouse1press()
+        genv.mouse1release()
+    end
+    genv.mouse2press = function()
+        ensure_cursor()
+        local vim = get_vim()
+        if vim then
+            pcall(function() vim:SendMouseButtonEvent(cursor_x, cursor_y, 1, true, game, 1) end)
+        end
+    end
+    genv.mouse2release = function()
+        ensure_cursor()
+        local vim = get_vim()
+        if vim then
+            pcall(function() vim:SendMouseButtonEvent(cursor_x, cursor_y, 1, false, game, 1) end)
+        end
+    end
+    genv.mouse2click = function()
+        genv.mouse2press()
+        genv.mouse2release()
+    end
+    genv.mousescroll = function(delta)
+        ensure_cursor()
+        local vim = get_vim()
+        if vim then
+            pcall(function() vim:SendMouseWheelEvent(cursor_x, cursor_y, (tonumber(delta) or 0) >= 0, game) end)
+        end
+    end
+end
 genv.getcallingscript = function()
     if checkcaller and checkcaller() then
         return nil

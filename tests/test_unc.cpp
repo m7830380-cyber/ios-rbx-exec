@@ -2462,22 +2462,28 @@ void install_mock_roblox_env(lua_State* L) {
                 if type(fn) == "function" then return fn(self, ...) end
             end,
         }
-        local function make_sig()
-            return setmetatable({ _conns = {} }, sig_mt)
+        local function make_sig(rep)
+            return setmetatable({ _conns = {}, _rep = (rep == true) }, sig_mt)
+        end
+
+        function cansignalreplicate(sig)
+            return type(sig) == "table" and sig._rep == true
         end
 
         local function make_instance(cls, parent)
             local id = next_id
             next_id += 1
             local u = __mock_new_instance_ud(id)
-            local props = { ClassName = cls, Name = cls, _id = id, _children = {}, Parent = parent, Changed = make_sig() }
-            if cls == "BindableEvent" then props.Event = make_sig()
-            elseif cls == "ClickDetector" then props.MouseClick = make_sig()
+            local props = { ClassName = cls, Name = cls, _id = id, _children = {}, Parent = parent, Changed = make_sig(false) }
+            if cls == "BindableEvent" then props.Event = make_sig(false)
+            elseif cls == "Tool" then props.Activated = make_sig(true)
+            elseif cls == "RemoteEvent" then props.OnServerEvent = make_sig(true)
+            elseif cls == "ClickDetector" then props.MouseClick = make_sig(true)
             elseif cls == "ProximityPrompt" then
-                props.Triggered = make_sig(); props.TriggerEnded = make_sig()
-                props.PromptButtonHoldBegan = make_sig(); props.PromptButtonHoldEnded = make_sig()
+                props.Triggered = make_sig(true); props.TriggerEnded = make_sig(true)
+                props.PromptButtonHoldBegan = make_sig(true); props.PromptButtonHoldEnded = make_sig(true)
                 props.HoldDuration = 0
-            elseif cls == "Part" then props.Touched = make_sig(); props.TouchEnded = make_sig(); props.Transparency = 0
+            elseif cls == "Part" then props.Touched = make_sig(false); props.TouchEnded = make_sig(false); props.Transparency = 0
             elseif cls == "RunService" then
                 props.BindToRenderStep = function() end
                 props.UnbindFromRenderStep = function() end

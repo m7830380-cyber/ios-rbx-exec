@@ -1,4 +1,5 @@
 #include "compiler.hpp"
+#include "decompiler.hpp"
 #include "init_scripts.hpp"
 #include "offsets.hpp"
 
@@ -2165,6 +2166,126 @@ int l_getscriptbytecode(lua_State* L) {
     return 1;
 }
 
+uint32_t build_decomp_proto_host(const Proto* p,
+                                 DecompModule& mod,
+                                 std::unordered_map<const Proto*, uint32_t>& memo) {
+    if (!p) return UINT32_MAX;
+    auto it = memo.find(p);
+    if (it != memo.end()) return it->second;
+    const uint32_t idx = static_cast<uint32_t>(mod.protos.size());
+    mod.protos.emplace_back();
+    memo[p] = idx;
+
+    DecompProto dp;
+    dp.maxstacksize = p->maxstacksize;
+    dp.numparams = p->numparams;
+    dp.numupvalues = p->nups;
+    dp.is_vararg = p->is_vararg;
+    dp.linedefined = p->linedefined;
+    if (p->debugname) dp.debugname.assign(getstr(p->debugname), p->debugname->len);
+
+    if (p->code && p->sizecode > 0) {
+        dp.code.assign(p->code, p->code + p->sizecode);
+    }
+
+    if (p->p && p->sizep > 0) {
+        dp.child_protos.reserve(static_cast<size_t>(p->sizep));
+        for (int i = 0; i < p->sizep; ++i) {
+            dp.child_protos.push_back(build_decomp_proto_host(p->p[i], mod, memo));
+        }
+    }
+
+    if (p->k && p->sizek > 0) {
+        dp.k.resize(static_cast<size_t>(p->sizek));
+        for (int i = 0; i < p->sizek; ++i) {
+            const TValue& tv = p->k[i];
+            DecompConstant& dc = dp.k[i];
+            if (ttisboolean(&tv)) {
+                dc.kind = DecompConstant::Kind::Boolean;
+                dc.bool_val = bvalue(&tv) != 0;
+            } else if (ttisnumber(&tv)) {
+                dc.kind = DecompConstant::Kind::Number;
+                dc.num_val = nvalue(&tv);
+            } else if (ttisvector(&tv)) {
+                dc.kind = DecompConstant::Kind::Vector;
+                const float* v = vvalue(&tv);
+                dc.vec_val[0] = v[0];
+                dc.vec_val[1] = v[1];
+                dc.vec_val[2] = v[2];
+            } else if (ttisstring(&tv)) {
+                dc.kind = DecompConstant::Kind::String;
+                dc.str_val.assign(svalue(&tv), tsvalue(&tv)->len);
+            } else if (ttistable(&tv)) {
+                dc.kind = DecompConstant::Kind::Table;
+            } else if (ttisfunction(&tv)) {
+                const Closure* cl = clvalue(&tv);
+                if (cl && !cl->isC) {
+                    dc.kind = DecompConstant::Kind::Closure;
+                    dc.closure_proto_idx = build_decomp_proto_host(cl->l.p, mod, memo);
+                }
+            }
+        }
+    }
+
+    mod.protos[idx] = std::move(dp);
+    return idx;
+}
+
+int l_decompile_host(lua_State* L) {
+    if (lua_gettop(L) < 1) {
+        luaL_error(L, "expected script Instance or function for decompile");
+    }
+    if (lua_isfunction(L, 1)) {
+        if (lua_iscfunction(L, 1)) {
+            lua_pushstring(L, "-- C closure\n");
+            return 1;
+        }
+        const TValue* tv = luaA_toobject(L, 1);
+        const Closure* cl = clvalue(tv);
+        DecompModule mod;
+        mod.version = LBC_VERSION_TARGET;
+        std::unordered_map<const Proto*, uint32_t> memo;
+        mod.main_proto = build_decomp_proto_host(cl->l.p, mod, memo);
+        const std::string src = decompile_module(mod);
+        lua_pushlstring(L, src.data(), src.size());
+        return 1;
+    }
+    // Instance: check if bytecode compiled or plain
+    lua_getglobal(L, "getscriptbytecode");
+    if (lua_isfunction(L, -1)) {
+        lua_pushvalue(L, 1);
+        lua_call(L, 1, 1);
+        if (lua_isstring(L, -1)) {
+            size_t len = 0;
+            const char* ptr = lua_tolstring(L, -1, &len);
+            std::string bc(ptr, len);
+            if (!bc.empty() && static_cast<uint8_t>(bc[0]) >= 3 && static_cast<uint8_t>(bc[0]) <= 14) {
+                const std::string src = decompile_luau_bytecode(bc, true);
+                lua_pushlstring(L, src.data(), src.size());
+                return 1;
+            }
+        }
+        lua_pop(L, 1);
+    } else {
+        lua_pop(L, 1);
+    }
+    lua_pushstring(L, "-- Script has no bytecode\n");
+    return 1;
+}
+
+int l_replicatesignal_host(lua_State* L) {
+    if (lua_gettop(L) < 1) luaL_error(L, "expected RBXScriptSignal for replicatesignal");
+    lua_getglobal(L, "cansignalreplicate");
+    lua_pushvalue(L, 1);
+    lua_call(L, 1, 1);
+    const bool ok = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+    if (!ok) {
+        luaL_error(L, "signal cannot be replicated");
+    }
+    return 0;
+}
+
 void install_mock_roblox_env(lua_State* L) {
     static const char kMockRobloxLua[] = R"LUA(
         local instances = {}
@@ -2717,6 +2838,8 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "getcustomasset", l_getcustomasset);
     reg_fn(L, -1, "getscriptbytecode", l_getscriptbytecode);
     reg_fn(L, -1, "dumpstring", l_getscriptbytecode);
+    reg_fn(L, -1, "decompile", l_decompile_host);
+    reg_fn(L, -1, "replicatesignal", l_replicatesignal_host);
     reg_fn(L, -1, "__alterror_httpget", l_httpget_mock);
     reg_fn(L, -1, "__alterror_httppost", l_noop);
     reg_fn(L, -1, "request", l_request);
@@ -2987,6 +3110,49 @@ int main(int argc, char** argv) {
             part.Anchored = true
             assert(isnetworkowner(part) == false, "anchored Part should not be network-owned")
             part:Destroy()
+
+            -- decompile tests: live Lua closures + recompilation verification
+            local function sample_math(a, b)
+                local total = 0
+                for i = 1, a do
+                    if i % 2 == 0 then
+                        total = total + i * b
+                    else
+                        total = total + 1
+                    end
+                end
+                local n = 0
+                while n < 2 do
+                    n = n + 1
+                    total = total + n
+                end
+                local t = { 10, 20 }
+                t.x = 5
+                local inner = function(k) return k + t.x + t[1] end
+                return total + inner(3)
+            end
+            local dec_src = decompile(sample_math)
+            assert(type(dec_src) == "string" and #dec_src > 20, "decompile returned empty string")
+            local recomp_fn, recomp_err = loadstring(dec_src)
+            assert(type(recomp_fn) == "function", "decompile output did not compile: " .. tostring(recomp_err) .. "\n" .. dec_src)
+            local recovered = recomp_fn()
+            assert(type(recovered) == "function", "decompile did not reconstruct wrapper function")
+            assert(recovered(5, 3) == sample_math(5, 3),
+                string.format("decompiled function mismatch: got %s expected %s\n%s",
+                              tostring(recovered(5, 3)), tostring(sample_math(5, 3)), dec_src))
+
+            assert(decompile(print) == "-- C closure\n", "decompile(C closure) mismatch")
+            local empty_scr = Instance.new("LocalScript")
+            assert(type(decompile(empty_scr)) == "string", "decompile(LocalScript) did not return string")
+            empty_scr:Destroy()
+
+            -- replicatesignal tests
+            local tool = Instance.new("Tool")
+            assert(pcall(replicatesignal, tool.Activated) == true, "replicatesignal failed on replicable Tool.Activated")
+            tool:Destroy()
+            local bindable = Instance.new("BindableEvent")
+            assert(pcall(replicatesignal, bindable.Event) == false, "replicatesignal should error on non-replicable BindableEvent.Event")
+            bindable:Destroy()
         )LUA";
         g_thread_ids[exec_L] = 8;
         std::string fx_err;

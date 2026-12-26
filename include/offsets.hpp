@@ -191,6 +191,22 @@ namespace instance {
     inline constexpr size_t    roblox_locked   = 0x95;
 }
 
+namespace script_bytecode {
+    inline constexpr uint8_t   decode_key             = 203;       // canon_op = (wire_op * 203) & 0xff (227^-1 mod 256)
+    inline constexpr size_t    protected_string_off   = 0x108;     // LocalScript / ModuleScript ProtectedString offset
+    inline constexpr size_t    corescript_ps_off      = 0x160;     // CoreScript ProtectedString offset
+    inline constexpr uintptr_t protected_string_view  = 0x2bef988; // BytecodeSpan(const ProtectedString*) -> {data, size}
+    inline constexpr uintptr_t zstd_decompress        = 0x17c4678; // size_t(void* dst, size_t cap, const void* src, size_t sz)
+}
+
+namespace signal_rep {
+    inline constexpr uintptr_t lua_to_variant         = 0x23754b4; // bool(lua_State*, int idx, Variant* out, int allow_table)
+    inline constexpr uintptr_t event_args_build       = 0x35430;   // void(void* ea[3], Variant* begin, Variant* end, size_t count)
+    inline constexpr uintptr_t event_args_destroy     = 0x34834;   // void(void** ea_ptr)
+    inline constexpr uintptr_t event_vec_clear        = 0x34874;   // void(FakeVec* v, Variant* begin)
+    inline constexpr uintptr_t raise_event_invocation = 0x2a758d0; // void(Instance*, const EventDescriptor*, const void* ea, const void* target16)
+}
+
 namespace network {
     inline constexpr size_t    part_primitive     = 0x168;     // PartInstance + 0x168 -> Primitive*
     inline constexpr uintptr_t get_root_primitive = 0x57e2dc;  // void* get_root_primitive(void* prim)

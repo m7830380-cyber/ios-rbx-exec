@@ -244,6 +244,12 @@ do
     genv.getscriptbytecode = function(scr)
         assert(typeof(scr) == "Instance", "expected Instance")
         if scr.Parent == nil then return nil end
+        if type(__alterror_getscriptbytecode_raw) == "function" then
+            local raw = __alterror_getscriptbytecode_raw(scr)
+            if type(raw) == "string" and #raw > 0 then
+                return raw
+            end
+        end
         if not _cached_script_bc then
             if type(__alterror_compile_luau) == "function" then
                 _cached_script_bc = __alterror_compile_luau("return nil")

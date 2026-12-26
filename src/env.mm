@@ -1,5 +1,6 @@
 #include "env.hpp"
 #include "compiler.hpp"
+#include "decompiler.hpp"
 #include "init_scripts.hpp"
 #include "offsets.hpp"
 
@@ -3085,6 +3086,242 @@ int l_load_bytecode_helper(lua_State* L) {
     return 1;
 }
 
+bool read_script_protected_bytecode(lua_State* L, int idx, std::string& out_bc, std::string& out_src) {
+    if (!g_api.base || !is_userdata_type(L, idx, "Instance")) return false;
+    void* cd = get_instance_class_desc(L, idx);
+    if (!cd) return false;
+    const auto* cname_ptr = *reinterpret_cast<const std::string* const*>(
+        reinterpret_cast<uintptr_t>(cd) + rbx::offsets::reflection::desc_name);
+    if (!cname_ptr || (reinterpret_cast<uintptr_t>(cname_ptr) & (sizeof(uintptr_t) - 1)) != 0 ||
+        cname_ptr->empty() || cname_ptr->size() > 128) {
+        return false;
+    }
+    const std::string& cname = *cname_ptr;
+    const bool is_script = (cname == "LocalScript" || cname == "ModuleScript" ||
+                            cname == "Script" || cname == "CoreScript");
+    if (!is_script) return false;
+
+    void* ud = g_api.touserdata(L, idx);
+    void* inst = ud ? *reinterpret_cast<void* const*>(ud) : nullptr;
+    if (!inst || (reinterpret_cast<uintptr_t>(inst) & (sizeof(uintptr_t) - 1)) != 0) return false;
+
+    const size_t ps_off = (cname == "CoreScript")
+                              ? rbx::offsets::script_bytecode::corescript_ps_off
+                              : rbx::offsets::script_bytecode::protected_string_off;
+    const void* ps = reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(inst) + ps_off);
+    const void* impl = *reinterpret_cast<const void* const*>(ps);
+    if (!impl || (reinterpret_cast<uintptr_t>(impl) & (sizeof(uintptr_t) - 1)) != 0) return false;
+
+    struct BytecodeSpan {
+        const char* data;
+        size_t size;
+    };
+    using GetSpanFn = BytecodeSpan (*)(const void*);
+    const BytecodeSpan span = resolve<GetSpanFn>(
+        g_api.base, rbx::offsets::script_bytecode::protected_string_view)(ps);
+    if (!span.data || span.size == 0 || span.size > 64u * 1024u * 1024u) return false;
+
+    if (span.size >= 12) {
+        std::vector<uint8_t> tmp(span.size);
+        std::memcpy(tmp.data(), span.data, span.size);
+        uint8_t key4[4];
+        for (int i = 0; i < 4; ++i) {
+            key4[i] = static_cast<uint8_t>(
+                (tmp[i] ^ static_cast<uint8_t>("RSB1"[i])) - i * 41);
+        }
+        for (size_t i = 0; i < tmp.size(); ++i) {
+            tmp[i] ^= static_cast<uint8_t>(key4[i & 3] + i * 41);
+        }
+        uint32_t unc_size = 0;
+        uint32_t zmagic = 0;
+        std::memcpy(&unc_size, tmp.data() + 4, sizeof(unc_size));
+        std::memcpy(&zmagic, tmp.data() + 8, sizeof(zmagic));
+        if (zmagic == 0xFD2FB528u && unc_size > 0 && unc_size < 64u * 1024u * 1024u) {
+            std::string raw(unc_size, '\0');
+            using ZstdDecompressFn = size_t (*)(void*, size_t, const void*, size_t);
+            const size_t dec_res = resolve<ZstdDecompressFn>(
+                g_api.base, rbx::offsets::script_bytecode::zstd_decompress)(
+                &raw[0], unc_size, tmp.data() + 8, tmp.size() - 8);
+            if (dec_res > 0 && dec_res <= unc_size) {
+                raw.resize(dec_res);
+                out_bc = std::move(raw);
+                return true;
+            }
+        }
+    }
+
+    const uint8_t b0 = static_cast<uint8_t>(span.data[0]);
+    if (b0 >= 3 && b0 <= 14) {
+        out_bc.assign(span.data, span.size);
+        return true;
+    }
+
+    out_src.assign(span.data, span.size);
+    return false;
+}
+
+uint32_t build_decomp_proto_recursive(const uint8_t* proto,
+                                      DecompModule& mod,
+                                      std::unordered_map<const void*, uint32_t>& memo) {
+    if (!proto) return UINT32_MAX;
+    auto it = memo.find(proto);
+    if (it != memo.end()) return it->second;
+
+    const uint32_t idx = static_cast<uint32_t>(mod.protos.size());
+    mod.protos.emplace_back();
+    memo[proto] = idx;
+
+    DecompProto dp;
+    dp.maxstacksize = proto[rbx_struct::proto_maxstacksize];
+    dp.numparams = proto[rbx_struct::proto_numparams];
+    dp.numupvalues = proto[rbx_struct::proto_nups];
+    dp.is_vararg = proto[rbx_struct::proto_is_vararg];
+    dp.linedefined = *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_linedefined);
+
+    const auto* dbg_ts = *reinterpret_cast<const uint8_t* const*>(proto + rbx_struct::proto_debugname);
+    if (dbg_ts) {
+        const uint32_t len = *reinterpret_cast<const uint32_t*>(dbg_ts + rbx_struct::tstr_len);
+        if (len > 0 && len < 4096) {
+            dp.debugname.assign(reinterpret_cast<const char*>(dbg_ts + rbx_struct::tstr_data), len);
+        }
+    }
+
+    const int32_t sizecode = *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizecode);
+    const uint32_t* code = *reinterpret_cast<const uint32_t* const*>(proto + rbx_struct::proto_code);
+    if (code && sizecode > 0 && sizecode < 1000000) {
+        dp.code.assign(code, code + sizecode);
+        for (uint32_t pc = 0; pc < dp.code.size();) {
+            const uint8_t wire_op = static_cast<uint8_t>(dp.code[pc] & 0xffu);
+            const uint8_t canon_op = static_cast<uint8_t>(
+                (static_cast<uint32_t>(wire_op) * rbx::offsets::script_bytecode::decode_key) & 0xffu);
+            dp.code[pc] = (dp.code[pc] & ~0xffu) | canon_op;
+            const int step = (canon_op < LOP__COUNT) ? Luau::getOpLength(static_cast<LuauOpcode>(canon_op)) : 1;
+            pc += static_cast<uint32_t>(step > 0 ? step : 1);
+        }
+    }
+
+    const int32_t sizep = *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizep);
+    const uint8_t* const* children = *reinterpret_cast<const uint8_t* const* const*>(proto + rbx_struct::proto_p);
+    if (children && sizep > 0 && sizep < 65536) {
+        dp.child_protos.reserve(static_cast<size_t>(sizep));
+        for (int32_t i = 0; i < sizep; ++i) {
+            dp.child_protos.push_back(build_decomp_proto_recursive(children[i], mod, memo));
+        }
+    }
+
+    const int32_t sizek = *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizek);
+    const uint8_t* k = *reinterpret_cast<const uint8_t* const*>(proto + rbx_struct::proto_k);
+    if (k && sizek > 0 && sizek < 1000000) {
+        dp.k.resize(static_cast<size_t>(sizek));
+        for (int32_t i = 0; i < sizek; ++i) {
+            const uint8_t* tv = k + static_cast<size_t>(i) * rbx_struct::tvalue_size;
+            const int32_t tt = *reinterpret_cast<const int32_t*>(tv + rbx_struct::tvalue_tt_off);
+            DecompConstant& dc = dp.k[i];
+            if (tt == LUA_TBOOLEAN) {
+                dc.kind = DecompConstant::Kind::Boolean;
+                dc.bool_val = (*reinterpret_cast<const int32_t*>(tv) != 0);
+            } else if (tt == LUA_TNUMBER) {
+                dc.kind = DecompConstant::Kind::Number;
+                std::memcpy(&dc.num_val, tv, sizeof(double));
+            } else if (tt == LUA_TVECTOR) {
+                dc.kind = DecompConstant::Kind::Vector;
+                float v[3] = {};
+                std::memcpy(v, tv, sizeof(v));
+                dc.vec_val[0] = v[0];
+                dc.vec_val[1] = v[1];
+                dc.vec_val[2] = v[2];
+            } else if (tt == LUA_TSTRING) {
+                const uint8_t* ts = *reinterpret_cast<const uint8_t* const*>(tv);
+                dc.kind = DecompConstant::Kind::String;
+                if (ts) {
+                    const uint32_t len = *reinterpret_cast<const uint32_t*>(ts + rbx_struct::tstr_len);
+                    if (len > 0 && len < 10000000) {
+                        dc.str_val.assign(reinterpret_cast<const char*>(ts + rbx_struct::tstr_data), len);
+                    }
+                }
+            } else if (tt == LUA_TTABLE) {
+                dc.kind = DecompConstant::Kind::Table;
+            } else if (tt == LUA_TFUNCTION) {
+                const auto* cl = *reinterpret_cast<const uint8_t* const*>(tv);
+                if (cl && cl[rbx_struct::cl_isC] == 0) {
+                    const auto* cp = *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p);
+                    dc.kind = DecompConstant::Kind::Closure;
+                    dc.closure_proto_idx = build_decomp_proto_recursive(cp, mod, memo);
+                }
+            }
+        }
+    }
+
+    mod.protos[idx] = std::move(dp);
+    return idx;
+}
+
+int l_getscriptbytecode_raw(lua_State* L) {
+    std::string bc;
+    std::string src;
+    if (!read_script_protected_bytecode(L, 1, bc, src) || bc.empty()) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    push_std_string(L, bc);
+    return 1;
+}
+
+int l_decompile(lua_State* L) {
+    if (g_api.gettop(L) < 1) {
+        if (g_api.error) {
+            g_api.pushstring(L, "expected script Instance or function for decompile");
+            g_api.error(L);
+        }
+        g_api.pushstring(L, "");
+        return 1;
+    }
+
+    const int t = g_api.type(L, 1);
+    if (t == LUA_TFUNCTION) {
+        if (g_api.iscfunction(L, 1)) {
+            g_api.pushstring(L, "-- C closure\n");
+            return 1;
+        }
+        const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+        const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
+        if (!proto) {
+            g_api.pushstring(L, "-- Missing function prototype\n");
+            return 1;
+        }
+        DecompModule mod;
+        mod.version = LBC_VERSION_TARGET;
+        std::unordered_map<const void*, uint32_t> memo;
+        mod.main_proto = build_decomp_proto_recursive(proto, mod, memo);
+        const std::string src = decompile_module(mod);
+        push_std_string(L, src);
+        return 1;
+    }
+
+    if (is_userdata_type(L, 1, "Instance")) {
+        std::string bc;
+        std::string plain;
+        if (read_script_protected_bytecode(L, 1, bc, plain)) {
+            const std::string src = decompile_luau_bytecode(bc, /*decode_wire_opcodes=*/true);
+            push_std_string(L, src);
+            return 1;
+        }
+        if (!plain.empty()) {
+            push_std_string(L, plain);
+            return 1;
+        }
+        g_api.pushstring(L, "-- Script has no bytecode\n");
+        return 1;
+    }
+
+    if (g_api.error) {
+        g_api.pushstring(L, "expected script Instance or function for decompile");
+        g_api.error(L);
+    }
+    g_api.pushstring(L, "");
+    return 1;
+}
+
 // ---------------------------------------------------------------------------
 // Regex library (std::regex ECMAScript)
 // ---------------------------------------------------------------------------
@@ -3653,6 +3890,120 @@ int l_cansignalreplicate(lua_State* L) {
     return 1;
 }
 
+void* get_signal_instance(lua_State* L, int idx) {
+    if (!is_rbx_script_signal(L, idx)) return nullptr;
+    void* ud = g_api.touserdata(L, idx);
+    void* ev = ud ? *reinterpret_cast<void* const*>(ud) : nullptr;
+    if (!ev || (reinterpret_cast<uintptr_t>(ev) & (sizeof(uintptr_t) - 1)) != 0) return nullptr;
+
+    void* inst = *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(ev) + 0x18);
+    void* weak_cnt = *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(ev) + 0x20);
+    if (weak_cnt && (reinterpret_cast<uintptr_t>(weak_cnt) & (sizeof(uintptr_t) - 1)) == 0) {
+        const int64_t shared_owners = *reinterpret_cast<const int64_t*>(
+            reinterpret_cast<uintptr_t>(weak_cnt) + 0x08);
+        if (shared_owners < 0) return nullptr;
+    }
+    if (!inst || (reinterpret_cast<uintptr_t>(inst) & (sizeof(uintptr_t) - 1)) != 0) {
+        // Fallback if EventDescriptor was at +0x18
+        inst = *reinterpret_cast<void* const*>(ev);
+        if (!inst || (reinterpret_cast<uintptr_t>(inst) & (sizeof(uintptr_t) - 1)) != 0) return nullptr;
+    }
+    const void* cd = *reinterpret_cast<const void* const*>(
+        reinterpret_cast<uintptr_t>(inst) + rbx::offsets::instance::class_desc);
+    return (cd && get_descriptor_rtti_name(cd)) ? inst : nullptr;
+}
+
+int l_replicatesignal(lua_State* L) {
+    if (!is_rbx_script_signal(L, 1)) {
+        if (g_api.error) {
+            g_api.pushstring(L, "expected RBXScriptSignal for replicatesignal");
+            g_api.error(L);
+        }
+        return 0;
+    }
+    const void* desc = get_signal_event_descriptor(L, 1);
+    if (!desc || !can_remote_event_replicate(desc)) {
+        if (g_api.error) {
+            g_api.pushstring(L, "signal cannot be replicated");
+            g_api.error(L);
+        }
+        return 0;
+    }
+    void* inst = get_signal_instance(L, 1);
+    if (!inst || !g_api.base) {
+        if (g_api.error) {
+            g_api.pushstring(L, "signal instance is no longer valid");
+            g_api.error(L);
+        }
+        return 0;
+    }
+
+    const int top = g_api.gettop(L);
+    const int argc = (top > 1) ? (top - 1) : 0;
+    if (argc > 64) {
+        if (g_api.error) {
+            g_api.pushstring(L, "too many arguments for replicatesignal");
+            g_api.error(L);
+        }
+        return 0;
+    }
+
+    struct alignas(16) VariantSlot {
+        uint8_t bytes[0x50];
+    };
+    struct FakeVec {
+        VariantSlot* begin;
+        VariantSlot* end;
+        VariantSlot* cap;
+    };
+
+    std::vector<VariantSlot> vars(static_cast<size_t>(argc));
+    if (argc > 0) {
+        std::memset(vars.data(), 0, vars.size() * sizeof(VariantSlot));
+        using LuaToVarFn = bool (*)(lua_State*, int, VariantSlot*, int);
+        auto conv_fn = resolve<LuaToVarFn>(g_api.base, rbx::offsets::signal_rep::lua_to_variant);
+        using ClearVecFn = void (*)(FakeVec*, VariantSlot*);
+        auto clear_fn = resolve<ClearVecFn>(g_api.base, rbx::offsets::signal_rep::event_vec_clear);
+
+        for (int i = 0; i < argc; ++i) {
+            if (!conv_fn(L, 2 + i, &vars[static_cast<size_t>(i)], 1)) {
+                if (i > 0) {
+                    FakeVec fv{vars.data(), vars.data() + i, vars.data() + vars.size()};
+                    clear_fn(&fv, fv.begin);
+                }
+                if (g_api.error) {
+                    push_std_string(L, "unable to convert argument #" + std::to_string(i + 1));
+                    g_api.error(L);
+                }
+                return 0;
+            }
+        }
+    }
+
+    void* event_args[3] = {nullptr, nullptr, nullptr};
+    if (argc > 0) {
+        using BuildArgsFn = void (*)(void*, const void*, const void*, size_t);
+        resolve<BuildArgsFn>(g_api.base, rbx::offsets::signal_rep::event_args_build)(
+            event_args, vars.data(), vars.data() + vars.size(), vars.size());
+    }
+
+    alignas(16) uint8_t target[16] = {};
+    using RaiseFn = void (*)(void*, const void*, const void*, const void*);
+    resolve<RaiseFn>(g_api.base, rbx::offsets::signal_rep::raise_event_invocation)(
+        inst, desc, event_args, target);
+
+    if (argc > 0) {
+        void* ea_ptr = event_args;
+        using DestroyArgsFn = void (*)(void**);
+        resolve<DestroyArgsFn>(g_api.base, rbx::offsets::signal_rep::event_args_destroy)(&ea_ptr);
+
+        FakeVec fv{vars.data(), vars.data() + vars.size(), vars.data() + vars.size()};
+        using ClearVecFn = void (*)(FakeVec*, VariantSlot*);
+        resolve<ClearVecFn>(g_api.base, rbx::offsets::signal_rep::event_vec_clear)(&fv, fv.begin);
+    }
+    return 0;
+}
+
 int l_getsignalarguments(lua_State* L) {
     const void* desc = get_signal_event_descriptor(L, 1);
     const auto args = collect_signal_args(desc);
@@ -4083,6 +4434,8 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "loadstring", l_loadstring);
     register_fn(L_vm, -1, "__alterror_compile_luau", l_compile_luau_helper);
     register_fn(L_vm, -1, "__alterror_load_bytecode", l_load_bytecode_helper);
+    register_fn(L_vm, -1, "__alterror_getscriptbytecode_raw", l_getscriptbytecode_raw);
+    register_fn(L_vm, -1, "decompile", l_decompile);
     register_fn(L_vm, -1, "getfunctionhash", l_getfunctionhash);
     register_fn(L_vm, -1, "iscclosure", l_iscclosure);
     register_fn(L_vm, -1, "islclosure", l_islclosure);
@@ -4116,6 +4469,7 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "getproperties", l_getproperties);
     register_fn(L_vm, -1, "gethiddenproperties", l_gethiddenproperties);
     register_fn(L_vm, -1, "cansignalreplicate", l_cansignalreplicate);
+    register_fn(L_vm, -1, "replicatesignal", l_replicatesignal);
     register_fn(L_vm, -1, "getsignalarguments", l_getsignalarguments);
     register_fn(L_vm, -1, "getsignalargumentsinfo", l_getsignalargumentsinfo);
     register_fn(L_vm, -1, "getsignalwhitelist", l_getsignalwhitelist);

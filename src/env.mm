@@ -231,6 +231,12 @@ namespace rbx_struct {
     constexpr size_t global_gcstate   = 0x29;
     constexpr size_t global_curwhite  = 0x2a;
     constexpr size_t global_gcthresh  = 0x38;
+    constexpr size_t global_udatadirect   = 0x930;
+    constexpr size_t udatadirect_size     = 0x48;
+    constexpr size_t udatadirect_index    = 0x30;
+    constexpr size_t udatadirect_newindex = 0x38;
+    constexpr size_t udatadirect_namecall = 0x40;
+    constexpr int    utag_limit           = 128;
 
     constexpr size_t cl_isC           = 0x03;
     constexpr size_t cl_stacksize     = 0x04;
@@ -1113,6 +1119,25 @@ int l_makereadonly(lua_State* L) {
 int l_makewritable(lua_State* L) {
     if (g_api.type(L, 1) == LUA_TTABLE) {
         g_api.setreadonly(L, 1, 0);
+    }
+    return 0;
+}
+
+void disable_udatadirect_for_tag(lua_State* L, int tag) {
+    if (!L || tag < 0 || tag >= rbx_struct::utag_limit) return;
+    const uintptr_t g = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_global);
+    if (!g) return;
+    const uintptr_t entry = g + rbx_struct::global_udatadirect +
+                            static_cast<size_t>(tag) * rbx_struct::udatadirect_size;
+    *reinterpret_cast<void**>(entry + rbx_struct::udatadirect_index) = nullptr;
+    *reinterpret_cast<void**>(entry + rbx_struct::udatadirect_newindex) = nullptr;
+    *reinterpret_cast<void**>(entry + rbx_struct::udatadirect_namecall) = nullptr;
+}
+
+int l_disable_udatadirect(lua_State* L) {
+    if (g_api.type(L, 1) == LUA_TUSERDATA && g_api.userdatatag) {
+        disable_udatadirect_for_tag(L, g_api.userdatatag(L, 1));
     }
     return 0;
 }
@@ -3356,6 +3381,228 @@ int l_gethiddenproperties(lua_State* L) {
 }
 
 // ---------------------------------------------------------------------------
+// Signal Reflection (cansignalreplicate / getsignalarguments* / whitelist)
+// ---------------------------------------------------------------------------
+
+bool is_in_image_range(uintptr_t ptr, uintptr_t start_off, uintptr_t end_off) noexcept {
+    if (!g_api.base || !ptr) return false;
+    return ptr >= (g_api.base + start_off) && ptr < (g_api.base + end_off);
+}
+
+const char* get_descriptor_rtti_name(const void* obj) noexcept {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(obj);
+    if (!addr || (addr & (sizeof(uintptr_t) - 1)) != 0) return nullptr;
+    const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(addr);
+    if (!is_in_image_range(vt, rbx::offsets::reflection::data_const_start,
+                           rbx::offsets::reflection::data_const_end) ||
+        (vt & (sizeof(uintptr_t) - 1)) != 0) {
+        return nullptr;
+    }
+    const uintptr_t ti = *reinterpret_cast<const uintptr_t*>(vt - sizeof(uintptr_t));
+    if (!is_in_image_range(ti, rbx::offsets::reflection::data_const_start,
+                           rbx::offsets::reflection::data_const_end) ||
+        (ti & (sizeof(uintptr_t) - 1)) != 0) {
+        return nullptr;
+    }
+    const uintptr_t name_ptr = *reinterpret_cast<const uintptr_t*>(ti + sizeof(uintptr_t));
+    if (!is_in_image_range(name_ptr, 0, rbx::offsets::reflection::text_end)) return nullptr;
+    return reinterpret_cast<const char*>(name_ptr);
+}
+
+bool is_remote_event_desc(const void* desc) noexcept {
+    const char* rtti = get_descriptor_rtti_name(desc);
+    return rtti && std::strncmp(rtti, "N3RBX10Reflection15RemoteEventDesc", 35) == 0;
+}
+
+bool is_event_desc(const void* desc) noexcept {
+    const char* rtti = get_descriptor_rtti_name(desc);
+    if (!rtti) return false;
+    return std::strncmp(rtti, "N3RBX10Reflection15RemoteEventDesc", 35) == 0 ||
+           std::strncmp(rtti, "N3RBX10Reflection9EventDesc", 27) == 0 ||
+           std::strcmp(rtti, "N3RBX10Reflection15EventDescriptorE") == 0;
+}
+
+bool can_remote_event_replicate(const void* desc) noexcept {
+    if (!is_remote_event_desc(desc)) return false;
+    const auto* vt = *reinterpret_cast<void* const* const*>(desc);
+    if (!vt || !vt[4]) return true;
+    using CanRepFn = uint8_t (*)(const void*);
+    return reinterpret_cast<CanRepFn>(vt[4])(desc) != 0;
+}
+
+std::string safe_descriptor_name(const void* desc) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(desc);
+    if (!addr || (addr & (sizeof(uintptr_t) - 1)) != 0) return {};
+    const auto* name_str = *reinterpret_cast<const std::string* const*>(
+        addr + rbx::offsets::reflection::desc_name);
+    if (!name_str || (reinterpret_cast<uintptr_t>(name_str) & (sizeof(uintptr_t) - 1)) != 0) {
+        return {};
+    }
+    if (name_str->empty() || name_str->size() > 256) return {};
+    return *name_str;
+}
+
+bool is_rbx_script_signal(lua_State* L, int idx) {
+    if (g_api.type(L, idx) != LUA_TUSERDATA) return false;
+    if (!g_api.getmetatable(L, idx)) return false;
+    g_api.rawgetfield(L, -1, "__type");
+    const std::string type_name = to_std_string(L, -1);
+    pop(L, 2);
+    return type_name == "RBXScriptSignal";
+}
+
+const void* get_signal_event_descriptor(lua_State* L, int idx) {
+    if (!is_rbx_script_signal(L, idx)) return nullptr;
+    void* ud = g_api.touserdata(L, idx);
+    if (!ud) return nullptr;
+    void* ev = *reinterpret_cast<void* const*>(ud);
+    if (!ev || (reinterpret_cast<uintptr_t>(ev) & (sizeof(uintptr_t) - 1)) != 0) return nullptr;
+    const void* desc = *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(ev) + 0x18);
+    return is_event_desc(desc) ? desc : nullptr;
+}
+
+struct SignalArgInfo {
+    std::string name;
+    std::string type;
+};
+
+std::vector<SignalArgInfo> collect_signal_args(const void* desc) {
+    std::vector<SignalArgInfo> out;
+    if (!desc) return out;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(desc);
+    const uintptr_t begin = *reinterpret_cast<const uintptr_t*>(
+        addr + rbx::offsets::reflection::event_sig_begin);
+    const uintptr_t end = *reinterpret_cast<const uintptr_t*>(
+        addr + rbx::offsets::reflection::event_sig_end);
+    if (!begin || end <= begin || (begin & (sizeof(uintptr_t) - 1)) != 0) return out;
+    const size_t diff = static_cast<size_t>(end - begin);
+    if (diff % rbx::offsets::reflection::event_arg_stride != 0) return out;
+    const size_t count = diff / rbx::offsets::reflection::event_arg_stride;
+    if (count > 64) return out;
+
+    for (size_t i = 0; i < count; ++i) {
+        const uintptr_t arg = begin + i * rbx::offsets::reflection::event_arg_stride;
+        const auto* arg_name = *reinterpret_cast<const std::string* const*>(
+            arg + rbx::offsets::reflection::arg_name);
+        const void* base_type = *reinterpret_cast<const void* const*>(
+            arg + rbx::offsets::reflection::arg_base_type);
+        const void* obj_type = *reinterpret_cast<const void* const*>(
+            arg + rbx::offsets::reflection::arg_obj_type);
+
+        std::string tname;
+        if (obj_type) tname = safe_descriptor_name(obj_type);
+        if (tname.empty() && base_type) tname = safe_descriptor_name(base_type);
+        if (tname.empty()) tname = "Variant";
+
+        std::string aname;
+        if (arg_name && (reinterpret_cast<uintptr_t>(arg_name) & (sizeof(uintptr_t) - 1)) == 0 &&
+            arg_name->size() <= 256) {
+            aname = *arg_name;
+        }
+        out.push_back({std::move(aname), std::move(tname)});
+    }
+    return out;
+}
+
+int l_cansignalreplicate(lua_State* L) {
+    const void* desc = get_signal_event_descriptor(L, 1);
+    if (!desc) {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
+    g_api.pushboolean(L, can_remote_event_replicate(desc) ? 1 : 0);
+    return 1;
+}
+
+int l_getsignalarguments(lua_State* L) {
+    const void* desc = get_signal_event_descriptor(L, 1);
+    const auto args = collect_signal_args(desc);
+    g_api.createtable(L, static_cast<int>(args.size()), 0);
+    for (size_t i = 0; i < args.size(); ++i) {
+        push_std_string(L, args[i].type);
+        g_api.rawseti(L, -2, static_cast<int>(i + 1));
+    }
+    return 1;
+}
+
+int l_getsignalargumentsinfo(lua_State* L) {
+    const void* desc = get_signal_event_descriptor(L, 1);
+    const auto args = collect_signal_args(desc);
+    g_api.createtable(L, static_cast<int>(args.size()), 0);
+    for (size_t i = 0; i < args.size(); ++i) {
+        g_api.createtable(L, 0, 2);
+        push_std_string(L, args[i].name);
+        g_api.setfield(L, -2, "Name");
+        push_std_string(L, args[i].type);
+        g_api.setfield(L, -2, "Type");
+        g_api.rawseti(L, -2, static_cast<int>(i + 1));
+    }
+    return 1;
+}
+
+int l_getsignalwhitelist(lua_State* L) {
+    g_api.createtable(L, 0, 0);
+    if (!g_api.base) return 1;
+
+    struct ClassBucket {
+        const void* key;
+        const void* class_desc;
+    };
+    struct ClassMap {
+        const ClassBucket* buckets;
+        const ClassBucket* buckets_end;
+        const void* empty_key;
+        uint64_t count;
+    };
+
+    const auto* cmap = reinterpret_cast<const ClassMap*>(
+        g_api.base + rbx::offsets::reflection::class_map);
+    if (!cmap || !cmap->buckets || cmap->buckets_end <= cmap->buckets) return 1;
+
+    const size_t n_buckets = static_cast<size_t>(cmap->buckets_end - cmap->buckets);
+    if (n_buckets > 65536) return 1;
+
+    int out_idx = 1;
+    for (size_t bi = 0; bi < n_buckets; ++bi) {
+        const ClassBucket& b = cmap->buckets[bi];
+        if (!b.key || b.key == cmap->empty_key || !b.class_desc) continue;
+        if ((reinterpret_cast<uintptr_t>(b.class_desc) & (sizeof(uintptr_t) - 1)) != 0) continue;
+        if (!get_descriptor_rtti_name(b.class_desc)) continue;
+
+        const std::string parent_name = safe_descriptor_name(b.class_desc);
+        if (parent_name.empty()) continue;
+
+        const uintptr_t map_addr = reinterpret_cast<uintptr_t>(b.class_desc) +
+                                   rbx::offsets::reflection::cd_member_map;
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(map_addr + 0x00);
+        const MemberEntry* entries = *reinterpret_cast<const MemberEntry* const*>(map_addr + 0x20);
+        if (!entries || count == 0 || count > 8192) continue;
+
+        for (uint32_t mi = 0; mi < count; ++mi) {
+            const MemberEntry& entry = entries[mi];
+            if (!entry.desc || entry.kind == 0) continue;
+            if (!is_remote_event_desc(entry.desc)) continue;
+
+            const void* owner = *reinterpret_cast<const void* const*>(
+                reinterpret_cast<uintptr_t>(entry.desc) + rbx::offsets::reflection::desc_owner);
+            if (owner != b.class_desc) continue;
+            if (!can_remote_event_replicate(entry.desc)) continue;
+
+            const std::string ev_name = safe_descriptor_name(entry.desc);
+            if (ev_name.empty()) continue;
+
+            g_api.createtable(L, 0, 2);
+            push_std_string(L, ev_name);
+            g_api.setfield(L, -2, "Event");
+            push_std_string(L, parent_name);
+            g_api.setfield(L, -2, "Parent");
+            g_api.rawseti(L, -2, out_idx++);
+        }
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
 // FastFlags & FPS Cap
 // ---------------------------------------------------------------------------
 
@@ -3600,6 +3847,7 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "makewritable", l_makewritable);
     register_fn(L_vm, -1, "getnamecallmethod", l_getnamecallmethod);
     register_fn(L_vm, -1, "setnamecallmethod", l_setnamecallmethod);
+    register_fn(L_vm, -1, "__alterror_disable_udatadirect", l_disable_udatadirect);
 
     register_fn(L_vm, -1, "getgc", l_getgc);
     register_fn(L_vm, -1, "filtergc", l_filtergc);
@@ -3610,6 +3858,10 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "sethiddenproperty", l_sethiddenproperty);
     register_fn(L_vm, -1, "getproperties", l_getproperties);
     register_fn(L_vm, -1, "gethiddenproperties", l_gethiddenproperties);
+    register_fn(L_vm, -1, "cansignalreplicate", l_cansignalreplicate);
+    register_fn(L_vm, -1, "getsignalarguments", l_getsignalarguments);
+    register_fn(L_vm, -1, "getsignalargumentsinfo", l_getsignalargumentsinfo);
+    register_fn(L_vm, -1, "getsignalwhitelist", l_getsignalwhitelist);
     register_fn(L_vm, -1, "__alterror_debug_setsafeenv", l_debug_setsafeenv);
     register_fn(L_vm, -1, "__alterror_debug_getsafeenv", l_debug_getsafeenv);
     register_fn(L_vm, -1, "__alterror_debug_setname", l_debug_setname);
@@ -3681,6 +3933,13 @@ void install_executor_env(uintptr_t base, void* L_vm) {
 
     // Store __alterror_genv in registry
     g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegGenv);
+
+    // Disable Luau 0.750 udatadirect fast-path on Instance userdata so __index/__newindex/__namecall hooks run
+    g_api.rawgetfield(L_vm, LUA_GLOBALSINDEX, "game");
+    if (g_api.type(L_vm, -1) == LUA_TUSERDATA && g_api.userdatatag) {
+        disable_udatadirect_for_tag(L_vm, g_api.userdatatag(L_vm, -1));
+    }
+    pop(L_vm, 1);
 
     // 4. Run Lua init script to wire up game:HttpGet, Drawing, debug, etc.
     run_init_lua(L_vm);

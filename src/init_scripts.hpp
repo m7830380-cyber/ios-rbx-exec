@@ -130,6 +130,9 @@ genv.make_readonly = function(t) setreadonly(t, true) end
 
 -- hookmetamethod
 genv.hookmetamethod = function(obj, method, hook)
+    if type(__alterror_disable_udatadirect) == "function" then
+        __alterror_disable_udatadirect(obj)
+    end
     local mt = getrawmetatable(obj)
     assert(type(mt) == "table", "object has no metatable")
     local was_ro = isreadonly(mt)
@@ -217,6 +220,12 @@ genv.getcallingscript = function()
     if type(env) == "table" then
         local scr = rawget(env, "script")
         if typeof(scr) == "Instance" and scr:IsA("LuaSourceContainer") then
+            return scr
+        end
+    end
+    if type(getscriptfromthread) == "function" then
+        local ok, scr = pcall(getscriptfromthread, coroutine.running())
+        if ok and typeof(scr) == "Instance" and scr:IsA("LuaSourceContainer") then
             return scr
         end
     end
@@ -338,11 +347,29 @@ genv.gethui = function()
 end
 
 -- Instance helpers
+genv.getobjects = function(id)
+    return game:GetObjects(id)
+end
+
 genv.fireproximityprompt = function(pp)
     if typeof(pp) == "Instance" and pp:IsA("ProximityPrompt") then
-        pp:InputHoldBegin()
+        local players = game:GetService("Players")
+        local lp = players and players.LocalPlayer or nil
+        if pp.PromptButtonHoldBegan then
+            genv.firesignal(pp.PromptButtonHoldBegan, lp)
+        end
+        pcall(function() pp:InputHoldBegin() end)
         task.wait(pp.HoldDuration or 0)
-        pp:InputHoldEnd()
+        pcall(function() pp:InputHoldEnd() end)
+        if pp.Triggered then
+            genv.firesignal(pp.Triggered, lp)
+        end
+        if pp.TriggerEnded then
+            genv.firesignal(pp.TriggerEnded, lp)
+        end
+        if pp.PromptButtonHoldEnded then
+            genv.firesignal(pp.PromptButtonHoldEnded, lp)
+        end
     end
 end
 
@@ -523,6 +550,9 @@ do
 
     local ok_sig, sample_sig = pcall(function() return game.Changed end)
     if ok_sig and sample_sig then
+        if type(__alterror_disable_udatadirect) == "function" then
+            __alterror_disable_udatadirect(sample_sig)
+        end
         local smt = getrawmetatable(sample_sig)
         if type(smt) == "table" then
             local was_ro = isreadonly(smt)

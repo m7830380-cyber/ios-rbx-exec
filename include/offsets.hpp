@@ -27,11 +27,22 @@ namespace task_scheduler {
 }
 
 namespace reflection {
-    inline constexpr uintptr_t rbx_name_lookup = 0x2b4ea2c; // const RBX::Name* lookup(const char*, size_t)
-    inline constexpr uintptr_t find_member     = 0x23c1aec; // MemberEntry* find(void* cd_1e0, const RBX::Name* const*)
-    inline constexpr size_t    cd_member_map   = 0x1e0;     // ClassDescriptor + 0x1e0
-    inline constexpr size_t    desc_name       = 0x08;      // Descriptor + 0x8 -> const std::string*
-    inline constexpr size_t    prop_flags      = 0xb2;      // uint16_t flags (bit 4 = 0x10 isScriptable)
+    inline constexpr uintptr_t rbx_name_lookup  = 0x2b4ea2c; // const RBX::Name* lookup(const char*, size_t)
+    inline constexpr uintptr_t find_member      = 0x23c1aec; // MemberEntry* find(void* cd_1e0, const RBX::Name* const*)
+    inline constexpr uintptr_t class_map        = 0x67803c0; // DenseHashMap<RBX::Name*, ClassDescriptor*>
+    inline constexpr size_t    cd_member_map    = 0x1e0;     // ClassDescriptor + 0x1e0
+    inline constexpr size_t    desc_name        = 0x08;      // Descriptor + 0x8 -> const std::string*
+    inline constexpr size_t    desc_owner       = 0x30;      // MemberDescriptor::owner ClassDescriptor*
+    inline constexpr size_t    prop_flags       = 0xb2;      // uint16_t flags (bit 4 = 0x10 isScriptable)
+    inline constexpr size_t    event_sig_begin  = 0x60;      // EventDescriptor + 0x60 -> ArgumentDescriptor* begin
+    inline constexpr size_t    event_sig_end    = 0x68;      // EventDescriptor + 0x68 -> ArgumentDescriptor* end
+    inline constexpr size_t    event_arg_stride = 0x70;      // sizeof(ArgumentDescriptor)
+    inline constexpr size_t    arg_name         = 0x00;      // const RBX::Name* -> const std::string*
+    inline constexpr size_t    arg_base_type    = 0x08;      // const TypeDescriptor*
+    inline constexpr size_t    arg_obj_type     = 0x10;      // const ClassDescriptor* / ObjectType*
+    inline constexpr uintptr_t text_end         = 0x5e64000;
+    inline constexpr uintptr_t data_const_start = 0x5e64000;
+    inline constexpr uintptr_t data_const_end   = 0x646c000;
 }
 
 namespace flog {
@@ -97,8 +108,10 @@ namespace luau {
     inline constexpr uintptr_t lua_type        = 0x18aff34;
     inline constexpr uintptr_t lua_typename    = 0x18affa8;
     inline constexpr uintptr_t lua_iscfunction = 0x18affcc;
-    inline constexpr uintptr_t lua_isnumber    = 0x18b0048;
-    inline constexpr uintptr_t lua_isstring    = 0x18b00c4;
+    inline constexpr uintptr_t lua_isLfunction = 0x18b0048;
+    inline constexpr uintptr_t lua_isnumber    = 0x18b00c4;
+    inline constexpr uintptr_t lua_isstring    = 0x18b0148;
+    inline constexpr uintptr_t lua_isuserdata  = 0x18b0168;
     inline constexpr uintptr_t lua_rawequal    = 0x18b01d0;
     inline constexpr uintptr_t lua_tonumberx   = 0x18b03b4;
     inline constexpr uintptr_t lua_tointegerx  = 0x18b0458;

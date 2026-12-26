@@ -710,6 +710,30 @@ int l_makewritable(lua_State* L) {
     return 0;
 }
 
+int l_disable_udatadirect(lua_State* L) {
+    if (lua_type(L, 1) == LUA_TUSERDATA) {
+        const int tag = lua_userdatatag(L, 1);
+        if (tag >= 0 && tag < LUA_UTAG_LIMIT && L->global) {
+            L->global->udatadirect[tag].index = nullptr;
+            L->global->udatadirect[tag].newindex = nullptr;
+            L->global->udatadirect[tag].namecall = nullptr;
+        }
+    }
+    return 0;
+}
+
+void test_udata_direct_get(lua_State* L, void* /*data*/, int /*atom*/, uint16_t* /*slot*/, int /*utag*/) {
+    lua_pushstring(L, "direct");
+}
+
+void test_udata_direct_set(lua_State* /*L*/, void* /*data*/, int /*atom*/, uint16_t* /*slot*/, int /*utag*/) {
+}
+
+int test_udata_direct_namecall(lua_State* L, void* /*data*/, int /*atom*/, uint16_t* /*slot*/, int /*utag*/) {
+    lua_pushstring(L, "direct_nc");
+    return 1;
+}
+
 struct TestGcCtx {
     uint32_t tt_mask = 0;
     uint8_t gcstate = 0;
@@ -2201,9 +2225,11 @@ void install_mock_roblox_env(lua_State* L) {
                 elseif key == "Fire" and raw.ClassName == "BindableEvent" then
                     return function(_, ...) raw.Event:_fire(...) end
                 elseif key == "InputHoldBegin" and raw.ClassName == "ProximityPrompt" then
-                    return function() raw.Triggered:_fire(game:GetService("Players").LocalPlayer) end
+                    return function() end
                 elseif key == "InputHoldEnd" and raw.ClassName == "ProximityPrompt" then
                     return function() end
+                elseif key == "LoadLocalAsset" and raw.ClassName == "InsertService" then
+                    return function(_, id) return Instance.new("Model") end
                 elseif key == "GetDescendants" then
                     return function()
                         local out = {}
@@ -2316,7 +2342,10 @@ void install_mock_roblox_env(lua_State* L) {
             local props = { ClassName = cls, Name = cls, _id = id, _children = {}, Parent = parent, Changed = make_sig() }
             if cls == "BindableEvent" then props.Event = make_sig()
             elseif cls == "ClickDetector" then props.MouseClick = make_sig()
-            elseif cls == "ProximityPrompt" then props.Triggered = make_sig(); props.HoldDuration = 0
+            elseif cls == "ProximityPrompt" then
+                props.Triggered = make_sig(); props.TriggerEnded = make_sig()
+                props.PromptButtonHoldBegan = make_sig(); props.PromptButtonHoldEnded = make_sig()
+                props.HoldDuration = 0
             elseif cls == "Part" then props.Touched = make_sig(); props.TouchEnded = make_sig(); props.Transparency = 0
             elseif cls == "RunService" then
                 props.BindToRenderStep = function() end
@@ -2644,6 +2673,7 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "makewritable", l_makewritable);
     reg_fn(L, -1, "getnamecallmethod", l_getnamecallmethod);
     reg_fn(L, -1, "setnamecallmethod", l_setnamecallmethod);
+    reg_fn(L, -1, "__alterror_disable_udatadirect", l_disable_udatadirect);
     reg_fn(L, -1, "getgc", l_getgc);
     reg_fn(L, -1, "filtergc", l_filtergc);
     reg_fn(L, -1, "getinstances", l_getinstances);
@@ -2828,6 +2858,83 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Verify udatadirect deoptimization (LOP_GETUDATAKS/SETUDATAKS/NAMECALLUDATA -> __index/__newindex/__namecall),
+    // getcallbackvalue, fireproximityprompt, getrendersteppedlist, setnamecallmethod, and getobjects.
+    {
+        lua_newtable(L);
+        lua_pushcfunction(L, [](lua_State* SL) -> int {
+            lua_pushstring(SL, "mt_idx");
+            return 1;
+        }, "mt_idx");
+        lua_setfield(L, -2, "__index");
+        lua_pushcfunction(L, [](lua_State* SL) -> int {
+            lua_pushvalue(SL, 3);
+            lua_setglobal(SL, "__ud_last_newindex");
+            return 0;
+        }, "mt_newidx");
+        lua_setfield(L, -2, "__newindex");
+        lua_pushcfunction(L, [](lua_State* SL) -> int {
+            const char* m = lua_namecallatom(SL, nullptr);
+            std::string res = std::string("mt_nc:") + (m ? m : "nil");
+            lua_pushlstring(SL, res.data(), res.size());
+            return 1;
+        }, "mt_nc");
+        lua_setfield(L, -2, "__namecall");
+        lua_setuserdatametatable(L, 2);
+        lua_registeruserdatadirectaccess(L, 2, test_udata_direct_get, test_udata_direct_set, test_udata_direct_namecall);
+
+        lua_newuserdatatagged(exec_L, sizeof(int), 2);
+        lua_getuserdatametatable(exec_L, 2);
+        lua_setmetatable(exec_L, -2);
+        lua_setglobal(exec_L, "__ud_direct_probe");
+
+        static const char kFixTestsLua[] = R"LUA(
+            local u = __ud_direct_probe
+            local function probe_get(x) return x.Foo end
+            local function probe_set(x, v) x.Bar = v end
+            local function probe_nc(x) return x:Ping() end
+            assert(probe_get(u) == "direct", "udatadirect GET expected before hook")
+            probe_set(u, 99)
+            assert(__ud_last_newindex == nil, "udatadirect SET should bypass __newindex initially")
+            assert(probe_nc(u) == "direct_nc", "udatadirect NAMECALL expected before hook")
+
+            local orig_idx = hookmetamethod(u, "__index", function(self, k)
+                return "hook:" .. k
+            end)
+            assert(type(orig_idx) == "function", "hookmetamethod did not return original __index")
+            assert(probe_get(u) == "hook:Foo", "udatadirect GET was not deoptimized")
+            probe_set(u, 42)
+            assert(__ud_last_newindex == 42, "udatadirect SET was not deoptimized")
+            assert(probe_nc(u) == "mt_nc:Ping", "udatadirect NAMECALL was not deoptimized")
+
+            local bf = Instance.new("BindableFunction")
+            local cb = function(x) return x + 3 end
+            bf.OnInvoke = cb
+            assert(getcallbackvalue(bf, "OnInvoke") == cb, "getcallbackvalue failed")
+
+            local rs = game:GetService("RunService")
+            local rfn = function() end
+            rs:BindToRenderStep("TestStep", 100, rfn)
+            local rlist = getrendersteppedlist()
+            assert(type(rlist.TestStep) == "table" and rlist.TestStep.Function == rfn, "getrendersteppedlist missing TestStep")
+            rs:UnbindFromRenderStep("TestStep")
+            assert(getrendersteppedlist().TestStep == nil, "UnbindFromRenderStep did not remove TestStep")
+
+            local objs = getobjects("rbxassetid://12345")
+            assert(type(objs) == "table" and #objs == 1 and typeof(objs[1]) == "Instance", "getobjects failed")
+        )LUA";
+        std::string fx_err;
+        if (!compile_and_load(exec_L, kFixTestsLua, "@test_fixes", fx_err)) {
+            std::cerr << "[FAIL] test_fixes compile/load failed: " << fx_err << "\n";
+            return 1;
+        }
+        apply_env(exec_L);
+        if (lua_pcall(exec_L, 0, 0, 0) != 0) {
+            std::cerr << "[FAIL] test_fixes runtime failed: " << lua_tostring(exec_L, -1) << "\n";
+            return 1;
+        }
+    }
+
     luaC_fullgc(L);
     lua_unref(L, exec_ref);
 
@@ -2973,6 +3080,7 @@ int main(int argc, char** argv) {
         lua_getfield(vL, -1, "VyperiaUNCResults");
         bool complete = false;
         int fail_cnt = 0, pass_cnt = 0, blocked_cnt = 0;
+        int tracked_fail = 0;
         if (lua_istable(vL, -1)) {
             lua_getfield(vL, -1, "complete");
             complete = (lua_toboolean(vL, -1) != 0);
@@ -2998,6 +3106,15 @@ int main(int argc, char** argv) {
                         std::cout << "  [Vyperia] " << (st ? st : "?") << " " << (nm ? nm : "?")
                                   << (dt ? (std::string(" : ") + dt) : "") << "\n";
                     }
+                    if (st && std::string(st) == "FAIL" && nm) {
+                        const std::string name_s(nm);
+                        if (name_s == "debug.getstack" || name_s == "getcallbackvalue" ||
+                            name_s == "fireproximityprompt" || name_s == "getnamecallmethod" ||
+                            name_s == "setnamecallmethod" || name_s == "getrendersteppedlist" ||
+                            name_s == "getobjects") {
+                            tracked_fail++;
+                        }
+                    }
                     lua_pop(vL, 4);
                 }
             }
@@ -3007,8 +3124,9 @@ int main(int argc, char** argv) {
         lua_unref(L, v_ref);
         std::cout << "[VyperiaUNC] complete=" << (complete ? "true" : "false")
                   << " PASS=" << pass_cnt << " FAIL=" << fail_cnt << " BLOCKED=" << blocked_cnt << "\n";
-        if (!complete) {
-            std::cerr << "[FAIL] VyperiaUNC did not complete!\n";
+        if (!complete || tracked_fail > 0) {
+            std::cerr << "[FAIL] VyperiaUNC complete=" << complete
+                      << " tracked_fail=" << tracked_fail << "\n";
             return 1;
         }
     }

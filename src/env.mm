@@ -15,12 +15,150 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <os/log.h>
+#include <regex>
 #include <stdlib.h>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+@interface AlterrorWSClient : NSObject <NSURLSessionWebSocketDelegate>
+@property (nonatomic, strong) NSURLSession* session;
+@property (nonatomic, strong) NSURLSessionWebSocketTask* task;
+@property (nonatomic, assign) BOOL opened;
+@property (nonatomic, assign) BOOL closed;
+@property (nonatomic, copy) NSString* errText;
+- (BOOL)connectWithURL:(NSURL*)url timeoutSeconds:(double)timeout;
+- (void)sendText:(NSString*)text;
+- (void)closeConnection;
+- (void)drainMessages:(std::vector<std::string>&)outMsgs isClosed:(BOOL*)outClosed;
+@end
+
+@implementation AlterrorWSClient {
+    dispatch_semaphore_t _openSem;
+    std::mutex _mtx;
+    std::deque<std::string> _inbox;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _openSem = dispatch_semaphore_create(0);
+    }
+    return self;
+}
+
+- (BOOL)connectWithURL:(NSURL*)url timeoutSeconds:(double)timeout {
+    NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
+    _task = [_session webSocketTaskWithURL:url];
+    [_task resume];
+    [self receiveLoop];
+    const long waitRes = dispatch_semaphore_wait(
+        _openSem, dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(timeout * NSEC_PER_SEC)));
+    if (waitRes != 0 || !_opened || _closed) {
+        if (!_errText) _errText = @"WebSocket handshake failed";
+        return NO;
+    }
+    return YES;
+}
+
+- (void)receiveLoop {
+    __weak typeof(self) weakSelf = self;
+    [_task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage* message, NSError* error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (error) {
+            std::lock_guard<std::mutex> lk(strongSelf->_mtx);
+            if (!strongSelf.errText) strongSelf.errText = error.localizedDescription;
+            strongSelf.closed = YES;
+            return;
+        }
+        if (message) {
+            std::string payload;
+            if (message.type == NSURLSessionWebSocketMessageTypeString && message.string) {
+                payload = [message.string UTF8String];
+            } else if (message.type == NSURLSessionWebSocketMessageTypeData && message.data) {
+                payload.assign(static_cast<const char*>(message.data.bytes), message.data.length);
+            }
+            {
+                std::lock_guard<std::mutex> lk(strongSelf->_mtx);
+                strongSelf->_inbox.push_back(std::move(payload));
+            }
+        }
+        [strongSelf receiveLoop];
+    }];
+}
+
+- (void)sendText:(NSString*)text {
+    if (!_task || _closed) return;
+    NSURLSessionWebSocketMessage* msg = [[NSURLSessionWebSocketMessage alloc] initWithString:(text ?: @"")];
+    [_task sendMessage:msg completionHandler:^(NSError* error) {
+        if (error) {
+            std::lock_guard<std::mutex> lk(self->_mtx);
+            self.errText = error.localizedDescription;
+        }
+    }];
+}
+
+- (void)closeConnection {
+    {
+        std::lock_guard<std::mutex> lk(_mtx);
+        _closed = YES;
+    }
+    [_task cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
+    [_session finishTasksAndInvalidate];
+}
+
+- (void)drainMessages:(std::vector<std::string>&)outMsgs isClosed:(BOOL*)outClosed {
+    std::lock_guard<std::mutex> lk(_mtx);
+    while (!_inbox.empty()) {
+        outMsgs.push_back(std::move(_inbox.front()));
+        _inbox.pop_front();
+    }
+    if (outClosed) *outClosed = _closed;
+}
+
+- (void)URLSession:(NSURLSession*)session
+      webSocketTask:(NSURLSessionWebSocketTask*)webSocketTask
+didOpenWithProtocol:(NSString*)protocol {
+    (void)session;
+    (void)webSocketTask;
+    (void)protocol;
+    _opened = YES;
+    dispatch_semaphore_signal(_openSem);
+}
+
+- (void)URLSession:(NSURLSession*)session
+      webSocketTask:(NSURLSessionWebSocketTask*)webSocketTask
+   didCloseWithCode:(NSURLSessionWebSocketCloseCode)closeCode
+             reason:(NSData*)reason {
+    (void)session;
+    (void)webSocketTask;
+    (void)closeCode;
+    (void)reason;
+    {
+        std::lock_guard<std::mutex> lk(_mtx);
+        _closed = YES;
+    }
+    dispatch_semaphore_signal(_openSem);
+}
+
+- (void)URLSession:(NSURLSession*)session
+              task:(NSURLSessionTask*)task
+didCompleteWithError:(NSError*)error {
+    (void)session;
+    (void)task;
+    if (error) {
+        std::lock_guard<std::mutex> lk(_mtx);
+        if (!_errText) _errText = error.localizedDescription;
+        _closed = YES;
+    }
+    dispatch_semaphore_signal(_openSem);
+}
+@end
 
 namespace alterror {
 namespace {
@@ -106,19 +244,29 @@ namespace rbx_struct {
     constexpr size_t table_readonly   = 0x04;
     constexpr size_t table_safeenv    = 0x05;
 
-    constexpr size_t proto_source     = 0x08;
-    constexpr size_t proto_userdata   = 0x28;
-    constexpr size_t proto_nups       = 0x06;
-    constexpr size_t proto_k          = 0x60;
-    constexpr size_t proto_p          = 0x90;
-    constexpr size_t proto_id         = 0x98;
-    constexpr size_t proto_sizep      = 0x9c;
-    constexpr size_t proto_sizek      = 0xa8;
-    constexpr size_t proto_bc_id2     = 0xcc;
-    constexpr size_t global_bc_id_off = 0x5588;
+    constexpr size_t proto_maxstacksize = 0x03;
+    constexpr size_t proto_numparams    = 0x04;
+    constexpr size_t proto_is_vararg    = 0x05;
+    constexpr size_t proto_nups         = 0x06;
+    constexpr size_t proto_source       = 0x08;
+    constexpr size_t proto_userdata     = 0x28;
+    constexpr size_t proto_code         = 0x30;
+    constexpr size_t proto_debugname    = 0x48;
+    constexpr size_t proto_k            = 0x60;
+    constexpr size_t proto_p            = 0x90;
+    constexpr size_t proto_id           = 0x98;
+    constexpr size_t proto_sizep        = 0x9c;
+    constexpr size_t proto_sizek        = 0xa8;
+    constexpr size_t proto_linedefined  = 0xb0;
+    constexpr size_t proto_sizecode     = 0xb8;
+    constexpr size_t proto_bc_id2       = 0xcc;
+    constexpr size_t global_bc_id_off   = 0x5588;
 
-    constexpr size_t tvalue_size      = 16;
-    constexpr size_t tvalue_tt_off    = 12;
+    constexpr size_t tstr_len           = 0x14;
+    constexpr size_t tstr_data          = 0x18;
+
+    constexpr size_t tvalue_size        = 16;
+    constexpr size_t tvalue_tt_off      = 12;
 }
 
 struct Api {
@@ -1639,6 +1787,25 @@ struct HttpResult {
     std::string error;
 };
 
+const std::string& get_hwid_string() {
+    static std::string cached;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        @autoreleasepool {
+            NSUserDefaults* ud = [NSUserDefaults standardUserDefaults];
+            NSString* saved = [ud stringForKey:@"AlterrorDeviceHWID"];
+            if (!saved || saved.length < 8) {
+                NSUUID* vid = [UIDevice currentDevice].identifierForVendor;
+                saved = vid ? vid.UUIDString : [NSUUID UUID].UUIDString;
+                [ud setObject:saved forKey:@"AlterrorDeviceHWID"];
+                [ud synchronize];
+            }
+            cached = saved ? [saved UTF8String] : "Alterror-iOS-1.0";
+        }
+    });
+    return cached;
+}
+
 HttpResult perform_http(const std::string& url_str,
                         const std::string& method,
                         const std::vector<std::pair<std::string, std::string>>& req_headers,
@@ -1670,7 +1837,11 @@ HttpResult perform_http(const std::string& url_str,
         if (!has_ua) {
             [req setValue:@"Alterror/1.0 (iOS)" forHTTPHeaderField:@"User-Agent"];
         }
-        [req setValue:@"Alterror-iOS-1.0" forHTTPHeaderField:@"Alterror-Fingerprint"];
+        const std::string& hwid = get_hwid_string();
+        NSString* ns_hwid = [NSString stringWithUTF8String:hwid.c_str()];
+        if (ns_hwid) {
+            [req setValue:ns_hwid forHTTPHeaderField:@"Alterror-Fingerprint"];
+        }
 
         if (!req_body.empty()) {
             req.HTTPBody = [NSData dataWithBytes:req_body.data() length:req_body.size()];
@@ -2508,6 +2679,795 @@ int l_isrbxactive(lua_State* L) {
     return 1;
 }
 
+// ---------------------------------------------------------------------------
+// Extended Core & Extra Executor Functions
+// ---------------------------------------------------------------------------
+
+void sha384_update_proto(CC_SHA384_CTX* ctx, const uint8_t* proto) {
+    if (!proto) return;
+    const uint8_t hdr[4] = {
+        proto[rbx_struct::proto_nups],
+        proto[rbx_struct::proto_numparams],
+        proto[rbx_struct::proto_is_vararg],
+        proto[rbx_struct::proto_maxstacksize],
+    };
+    CC_SHA384_Update(ctx, hdr, sizeof(hdr));
+
+    const int32_t sizecode = *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizecode);
+    const uint32_t* code = *reinterpret_cast<const uint32_t* const*>(proto + rbx_struct::proto_code);
+    CC_SHA384_Update(ctx, &sizecode, sizeof(sizecode));
+    if (code && sizecode > 0 && sizecode < 1000000) {
+        CC_SHA384_Update(ctx, code, static_cast<CC_LONG>(sizecode) * sizeof(uint32_t));
+    }
+
+    const int32_t sizek = *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizek);
+    const uint8_t* k = *reinterpret_cast<const uint8_t* const*>(proto + rbx_struct::proto_k);
+    CC_SHA384_Update(ctx, &sizek, sizeof(sizek));
+    if (k && sizek > 0 && sizek < 1000000) {
+        for (int32_t i = 0; i < sizek; ++i) {
+            const uint8_t* tv = k + static_cast<size_t>(i) * rbx_struct::tvalue_size;
+            const int32_t tt = *reinterpret_cast<const int32_t*>(tv + rbx_struct::tvalue_tt_off);
+            CC_SHA384_Update(ctx, &tt, sizeof(tt));
+            if (tt == LUA_TBOOLEAN) {
+                const uint8_t b = (*reinterpret_cast<const int32_t*>(tv) != 0) ? 1 : 0;
+                CC_SHA384_Update(ctx, &b, 1);
+            } else if (tt == LUA_TNUMBER) {
+                CC_SHA384_Update(ctx, tv, sizeof(double));
+            } else if (tt == LUA_TVECTOR) {
+                CC_SHA384_Update(ctx, tv, sizeof(float) * 3);
+            } else if (tt == LUA_TSTRING) {
+                const uint8_t* ts = *reinterpret_cast<const uint8_t* const*>(tv);
+                if (ts) {
+                    const uint32_t len = *reinterpret_cast<const uint32_t*>(ts + rbx_struct::tstr_len);
+                    CC_SHA384_Update(ctx, &len, sizeof(len));
+                    if (len > 0 && len < 10000000) {
+                        CC_SHA384_Update(ctx, ts + rbx_struct::tstr_data, static_cast<CC_LONG>(len));
+                    }
+                }
+            }
+        }
+    }
+
+    const int32_t sizep = *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizep);
+    const uint8_t* const* children = *reinterpret_cast<const uint8_t* const* const*>(proto + rbx_struct::proto_p);
+    CC_SHA384_Update(ctx, &sizep, sizeof(sizep));
+    if (children && sizep > 0 && sizep < 65536) {
+        for (int32_t i = 0; i < sizep; ++i) {
+            sha384_update_proto(ctx, children[i]);
+        }
+    }
+}
+
+int l_getfunctionhash(lua_State* L) {
+    if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1)) {
+        if (g_api.error) {
+            g_api.pushstring(L, "expected Lua closure for getfunctionhash");
+            g_api.error(L);
+        }
+        g_api.pushnil(L);
+        return 1;
+    }
+    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
+    if (!proto) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    CC_SHA384_CTX ctx;
+    CC_SHA384_Init(&ctx);
+    sha384_update_proto(&ctx, proto);
+    uint8_t digest[CC_SHA384_DIGEST_LENGTH]{};
+    CC_SHA384_Final(digest, &ctx);
+    push_std_string(L, to_hex(digest, CC_SHA384_DIGEST_LENGTH));
+    return 1;
+}
+
+int l_debug_setname(lua_State* L) {
+    if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1) || !g_api.newlstr) {
+        return 0;
+    }
+    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    auto* proto = cl ? *reinterpret_cast<uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
+    if (!proto) return 0;
+    if (g_api.type(L, 2) == LUA_TNIL) {
+        *reinterpret_cast<void**>(proto + rbx_struct::proto_debugname) = nullptr;
+        return 0;
+    }
+    if (g_api.type(L, 2) != LUA_TSTRING) return 0;
+    const std::string name = to_std_string(L, 2);
+    void* ts = g_api.newlstr(L, name.data(), name.size());
+    *reinterpret_cast<void**>(proto + rbx_struct::proto_debugname) = ts;
+    gc_barrier(L, proto, ts);
+    return 0;
+}
+
+int l_debug_setinfo(lua_State* L) {
+    if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1) || g_api.type(L, 2) != LUA_TTABLE) {
+        return 0;
+    }
+    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    auto* proto = cl ? *reinterpret_cast<uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
+    if (!proto) return 0;
+
+    g_api.getfield(L, 2, "name");
+    if (g_api.type(L, -1) == LUA_TSTRING && g_api.newlstr) {
+        const std::string s = to_std_string(L, -1);
+        void* ts = g_api.newlstr(L, s.data(), s.size());
+        *reinterpret_cast<void**>(proto + rbx_struct::proto_debugname) = ts;
+        gc_barrier(L, proto, ts);
+    }
+    pop(L, 1);
+
+    g_api.getfield(L, 2, "currentline");
+    if (g_api.type(L, -1) == LUA_TNUMBER) {
+        *reinterpret_cast<int32_t*>(proto + rbx_struct::proto_linedefined) =
+            g_api.tointegerx(L, -1, nullptr);
+    }
+    pop(L, 1);
+
+    g_api.getfield(L, 2, "source");
+    if (g_api.type(L, -1) == LUA_TSTRING && g_api.newlstr) {
+        const std::string s = to_std_string(L, -1);
+        void* ts = g_api.newlstr(L, s.data(), s.size());
+        *reinterpret_cast<void**>(proto + rbx_struct::proto_source) = ts;
+        gc_barrier(L, proto, ts);
+    } else {
+        pop(L, 1);
+        g_api.getfield(L, 2, "short_src");
+        if (g_api.type(L, -1) == LUA_TSTRING && g_api.newlstr) {
+            const std::string s = to_std_string(L, -1);
+            void* ts = g_api.newlstr(L, s.data(), s.size());
+            *reinterpret_cast<void**>(proto + rbx_struct::proto_source) = ts;
+            gc_barrier(L, proto, ts);
+        }
+    }
+    pop(L, 1);
+    return 0;
+}
+
+bool thread_is_executor(lua_State* T) noexcept {
+    if (!T) return false;
+    const uintptr_t es = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(T) + rbx::offsets::extraspace::lua_state_off);
+    if (!es) return false;
+    const int32_t id = *reinterpret_cast<const int32_t*>(es + rbx::offsets::extraspace::identity);
+    return id >= static_cast<int32_t>(rbx::offsets::identity::executor_level);
+}
+
+int l_isourthread(lua_State* L) {
+    lua_State* target = L;
+    if (g_api.gettop(L) >= 1 && g_api.type(L, 1) == LUA_TTHREAD) {
+        const uint8_t* tv = stack_tvalue_at(L, 1);
+        target = tv ? *reinterpret_cast<lua_State* const*>(tv) : nullptr;
+    } else if (g_api.gettop(L) >= 1) {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
+    g_api.pushboolean(L, thread_is_executor(target) ? 1 : 0);
+    return 1;
+}
+
+int l_getscriptfromthread(lua_State* L) {
+    lua_State* target = L;
+    if (g_api.gettop(L) >= 1 && g_api.type(L, 1) == LUA_TTHREAD) {
+        const uint8_t* tv = stack_tvalue_at(L, 1);
+        target = tv ? *reinterpret_cast<lua_State* const*>(tv) : nullptr;
+    } else if (g_api.gettop(L) >= 1) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    if (!target || thread_is_executor(target)) {
+        g_api.pushnil(L);
+        return 1;
+    }
+
+    // 1. Check active Lua frames on target thread for env.script
+    const uint8_t* base_ci = *reinterpret_cast<const uint8_t* const*>(
+        reinterpret_cast<uintptr_t>(target) + rbx_struct::state_base_ci);
+    const uint8_t* ci = *reinterpret_cast<const uint8_t* const*>(
+        reinterpret_cast<uintptr_t>(target) + rbx_struct::state_ci);
+    if (base_ci && ci && ci >= base_ci) {
+        for (const uint8_t* p = ci; p > base_ci; p -= rbx_struct::ci_size) {
+            const uint8_t* func_tv = *reinterpret_cast<const uint8_t* const*>(p + rbx_struct::ci_func);
+            if (!func_tv) continue;
+            if (*reinterpret_cast<const int32_t*>(func_tv + rbx_struct::tvalue_tt_off) != LUA_TFUNCTION) continue;
+            const auto* cl = *reinterpret_cast<const uint8_t* const*>(func_tv);
+            if (!cl || cl[rbx_struct::cl_isC] != 0) continue;
+            void* env = *reinterpret_cast<void* const*>(cl + rbx_struct::cl_env);
+            if (!env) continue;
+            push_gc_object(L, env, LUA_TTABLE);
+            g_api.rawgetfield(L, -1, "script");
+            if (g_api.type(L, -1) == LUA_TUSERDATA) {
+                g_api.remove(L, -2);
+                return 1;
+            }
+            pop(L, 2);
+        }
+    }
+
+    // 2. Fallback: check target thread's global table (gt)
+    void* gt = *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(target) + rbx_struct::state_gt);
+    if (gt) {
+        push_gc_object(L, gt, LUA_TTABLE);
+        g_api.rawgetfield(L, -1, "script");
+        if (g_api.type(L, -1) == LUA_TUSERDATA) {
+            g_api.remove(L, -2);
+            return 1;
+        }
+        pop(L, 2);
+    }
+
+    g_api.pushnil(L);
+    return 1;
+}
+
+int l_gethwid(lua_State* L) {
+    push_std_string(L, get_hwid_string());
+    return 1;
+}
+
+int l_compile_luau_helper(lua_State* L) {
+    if (g_api.type(L, 1) != LUA_TSTRING) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    const std::string src = to_std_string(L, 1);
+    std::string bc;
+    if (!compile_luau(src, bc)) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    push_std_string(L, bc);
+    return 1;
+}
+
+int l_load_bytecode_helper(lua_State* L) {
+    if (g_api.type(L, 1) != LUA_TSTRING) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    const std::string bc = to_std_string(L, 1);
+    const std::string chunk = (g_api.gettop(L) >= 2 && g_api.type(L, 2) == LUA_TSTRING)
+                                  ? to_std_string(L, 2)
+                                  : "@scriptclosure";
+    if (load_luau_bytecode(g_api.base, L, chunk.c_str(), bc.data(), bc.size()) != 0) {
+        pop(L, 1);
+        g_api.pushnil(L);
+        return 1;
+    }
+    apply_executor_env(g_api.base, L);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Regex library (std::regex ECMAScript)
+// ---------------------------------------------------------------------------
+
+int l_regex_match(lua_State* L) {
+    if (g_api.type(L, 1) != LUA_TTABLE || g_api.type(L, 2) != LUA_TSTRING) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    g_api.getfield(L, 1, "__pattern");
+    const std::string pat = to_std_string(L, -1);
+    pop(L, 1);
+    const std::string input = to_std_string(L, 2);
+    try {
+        std::regex re(pat, std::regex_constants::ECMAScript);
+        std::smatch m;
+        if (std::regex_search(input, m, re)) {
+            push_std_string(L, m.str(0));
+            return 1;
+        }
+    } catch (...) {
+    }
+    g_api.pushnil(L);
+    return 1;
+}
+
+int l_regex_replace(lua_State* L) {
+    if (g_api.type(L, 1) != LUA_TTABLE || g_api.type(L, 2) != LUA_TSTRING || g_api.type(L, 3) != LUA_TSTRING) {
+        g_api.pushvalue(L, 2);
+        return 1;
+    }
+    g_api.getfield(L, 1, "__pattern");
+    const std::string pat = to_std_string(L, -1);
+    pop(L, 1);
+    const std::string input = to_std_string(L, 2);
+    const std::string repl = to_std_string(L, 3);
+    try {
+        std::regex re(pat, std::regex_constants::ECMAScript);
+        const std::string out = std::regex_replace(input, re, repl);
+        push_std_string(L, out);
+        return 1;
+    } catch (...) {
+        push_std_string(L, input);
+        return 1;
+    }
+}
+
+int l_regex_match_many(lua_State* L) {
+    g_api.createtable(L, 0, 0);
+    if (g_api.type(L, 1) != LUA_TTABLE || g_api.type(L, 2) != LUA_TSTRING) {
+        return 1;
+    }
+    g_api.getfield(L, 1, "__pattern");
+    const std::string pat = to_std_string(L, -1);
+    pop(L, 1);
+    const std::string input = to_std_string(L, 2);
+    try {
+        std::regex re(pat, std::regex_constants::ECMAScript);
+        int idx = 1;
+        for (std::sregex_iterator it(input.begin(), input.end(), re), end; it != end; ++it) {
+            push_std_string(L, it->str(0));
+            g_api.rawseti(L, -2, idx++);
+        }
+    } catch (...) {
+    }
+    return 1;
+}
+
+int l_regex_new(lua_State* L) {
+    const std::string pat = to_std_string(L, 1);
+    try {
+        std::regex re(pat, std::regex_constants::ECMAScript);
+        (void)re;
+    } catch (const std::regex_error& e) {
+        if (g_api.error) {
+            g_api.pushstring(L, e.what());
+            g_api.error(L);
+        }
+        g_api.pushnil(L);
+        return 1;
+    }
+    g_api.createtable(L, 0, 4);
+    push_std_string(L, pat);
+    g_api.setfield(L, -2, "__pattern");
+    register_fn(L, -1, "Match", l_regex_match);
+    register_fn(L, -1, "Replace", l_regex_replace);
+    register_fn(L, -1, "MatchMany", l_regex_match_many);
+    return 1;
+}
+
+int l_regex_escape(lua_State* L) {
+    const std::string s = to_std_string(L, 1);
+    std::string out;
+    out.reserve(s.size() * 2);
+    static constexpr const char kMeta[] = "\\^$.|?*+()[]{}";
+    for (char ch : s) {
+        if (std::strchr(kMeta, ch) != nullptr) {
+            out.push_back('\\');
+        }
+        out.push_back(ch);
+    }
+    push_std_string(L, out);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket (NSURLSessionWebSocketTask)
+// ---------------------------------------------------------------------------
+
+std::mutex g_ws_mtx;
+std::unordered_map<uint64_t, AlterrorWSClient*> g_ws_clients;
+uint64_t g_next_ws_id = 1;
+
+AlterrorWSClient* get_ws_client(uint64_t id) {
+    std::lock_guard<std::mutex> lk(g_ws_mtx);
+    auto it = g_ws_clients.find(id);
+    return (it != g_ws_clients.end()) ? it->second : nil;
+}
+
+int l_ws_connect(lua_State* L) {
+    const std::string url_str = to_std_string(L, 1);
+    uint64_t out_id = 0;
+    std::string err_str;
+    @autoreleasepool {
+        NSString* ns_url = [NSString stringWithUTF8String:url_str.c_str()];
+        NSURL* url = ns_url ? [NSURL URLWithString:ns_url] : nil;
+        if (!url) {
+            err_str = "Invalid WebSocket URL";
+        } else {
+            AlterrorWSClient* client = [[AlterrorWSClient alloc] init];
+            if ([client connectWithURL:url timeoutSeconds:10.0]) {
+                std::lock_guard<std::mutex> lk(g_ws_mtx);
+                out_id = g_next_ws_id++;
+                g_ws_clients[out_id] = client;
+            } else {
+                err_str = client.errText ? [client.errText UTF8String] : "WebSocket connection failed";
+                [client closeConnection];
+            }
+        }
+    }
+    if (out_id == 0) {
+        if (g_api.error) {
+            push_std_string(L, err_str);
+            g_api.error(L);
+        }
+        g_api.pushnil(L);
+        return 1;
+    }
+    g_api.pushnumber(L, static_cast<double>(out_id));
+    return 1;
+}
+
+int l_ws_send(lua_State* L) {
+    const uint64_t id = static_cast<uint64_t>(g_api.tonumberx(L, 1, nullptr));
+    const std::string msg = to_std_string(L, 2);
+    @autoreleasepool {
+        AlterrorWSClient* client = get_ws_client(id);
+        if (client) {
+            NSString* s = [[NSString alloc] initWithBytes:msg.data() length:msg.size() encoding:NSUTF8StringEncoding];
+            if (!s) s = [NSString stringWithUTF8String:msg.c_str()];
+            [client sendText:(s ?: @"")];
+        }
+    }
+    return 0;
+}
+
+int l_ws_close(lua_State* L) {
+    const uint64_t id = static_cast<uint64_t>(g_api.tonumberx(L, 1, nullptr));
+    @autoreleasepool {
+        AlterrorWSClient* client = get_ws_client(id);
+        if (client) {
+            [client closeConnection];
+        }
+    }
+    return 0;
+}
+
+int l_ws_poll(lua_State* L) {
+    const uint64_t id = static_cast<uint64_t>(g_api.tonumberx(L, 1, nullptr));
+    std::vector<std::string> msgs;
+    BOOL closed = YES;
+    @autoreleasepool {
+        AlterrorWSClient* client = get_ws_client(id);
+        if (client) {
+            [client drainMessages:msgs isClosed:&closed];
+            if (closed && msgs.empty()) {
+                std::lock_guard<std::mutex> lk(g_ws_mtx);
+                g_ws_clients.erase(id);
+            }
+        }
+    }
+    g_api.createtable(L, static_cast<int>(msgs.size()), 0);
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        push_std_string(L, msgs[i]);
+        g_api.rawseti(L, -2, static_cast<int>(i + 1));
+    }
+    g_api.pushboolean(L, closed ? 1 : 0);
+    return 2;
+}
+
+// ---------------------------------------------------------------------------
+// Reflection (PropertyDescriptor / ClassDescriptor)
+// ---------------------------------------------------------------------------
+
+struct MemberEntry {
+    void* desc;
+    uint32_t kind;
+    uint32_t pad;
+};
+
+void* get_instance_class_desc(lua_State* L, int idx) {
+    if (g_api.type(L, idx) != LUA_TUSERDATA) return nullptr;
+    void* ud = g_api.touserdata(L, idx);
+    if (!ud) return nullptr;
+    void* inst = *reinterpret_cast<void* const*>(ud);
+    if (!inst) return nullptr;
+    return *reinterpret_cast<void* const*>(
+        reinterpret_cast<uintptr_t>(inst) + rbx::offsets::instance::class_desc);
+}
+
+MemberEntry* find_instance_member(void* cd, const std::string& prop_name) {
+    if (!cd || prop_name.empty()) return nullptr;
+    using NameLookupFn = const void* (*)(const char*, size_t);
+    using FindMemberFn = MemberEntry* (*)(void*, const void* const*);
+    const void* rbx_name = resolve<NameLookupFn>(
+        g_api.base, rbx::offsets::reflection::rbx_name_lookup)(prop_name.c_str(), prop_name.size());
+    if (!rbx_name) return nullptr;
+    return resolve<FindMemberFn>(g_api.base, rbx::offsets::reflection::find_member)(
+        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(cd) + rbx::offsets::reflection::cd_member_map),
+        &rbx_name);
+}
+
+struct SafeFieldCtx {
+    int inst_idx;
+    const char* name;
+};
+
+void f_getfield_trampoline(lua_State* L, void* ud) {
+    auto* ctx = static_cast<SafeFieldCtx*>(ud);
+    g_api.getfield(L, ctx->inst_idx, ctx->name);
+}
+
+void f_setfield_trampoline(lua_State* L, void* ud) {
+    auto* ctx = static_cast<SafeFieldCtx*>(ud);
+    g_api.setfield(L, ctx->inst_idx, ctx->name);
+}
+
+bool safe_get_prop(lua_State* L, int inst_idx, const char* name) {
+    if (!g_api.luaD_pcall) return false;
+    uint8_t* stack = *reinterpret_cast<uint8_t* const*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_stack);
+    uint8_t* old_top = *reinterpret_cast<uint8_t* const*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_top);
+    if (!stack || !old_top) return false;
+    SafeFieldCtx ctx{inst_idx, name};
+    const int rc = g_api.luaD_pcall(L, &f_getfield_trampoline, &ctx, old_top - stack, 0);
+    if (rc != 0) {
+        pop(L, 1);
+        return false;
+    }
+    return true;
+}
+
+bool safe_set_prop(lua_State* L, int inst_idx, int val_idx, const char* name) {
+    if (!g_api.luaD_pcall) return false;
+    g_api.pushvalue(L, val_idx);
+    uint8_t* stack = *reinterpret_cast<uint8_t* const*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_stack);
+    uint8_t* old_top = *reinterpret_cast<uint8_t* const*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_top);
+    if (!stack || !old_top) {
+        pop(L, 1);
+        return false;
+    }
+    SafeFieldCtx ctx{inst_idx, name};
+    const int rc = g_api.luaD_pcall(L, &f_setfield_trampoline, &ctx, old_top - stack, 0);
+    if (rc != 0) {
+        pop(L, 1);
+        return false;
+    }
+    return true;
+}
+
+int l_isscriptable(lua_State* L) {
+    void* cd = get_instance_class_desc(L, 1);
+    const std::string prop = to_std_string(L, 2);
+    MemberEntry* entry = find_instance_member(cd, prop);
+    if (!entry || entry->kind != 0 || !entry->desc) {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
+    const uint16_t flags = *reinterpret_cast<const uint16_t*>(
+        reinterpret_cast<uintptr_t>(entry->desc) + rbx::offsets::reflection::prop_flags);
+    g_api.pushboolean(L, (flags & 0x10u) ? 1 : 0);
+    return 1;
+}
+
+int l_setscriptable(lua_State* L) {
+    void* cd = get_instance_class_desc(L, 1);
+    const std::string prop = to_std_string(L, 2);
+    const bool enable = (g_api.toboolean(L, 3) != 0);
+    MemberEntry* entry = find_instance_member(cd, prop);
+    if (!entry || entry->kind != 0 || !entry->desc) {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
+    auto* flags_ptr = reinterpret_cast<uint16_t*>(
+        reinterpret_cast<uintptr_t>(entry->desc) + rbx::offsets::reflection::prop_flags);
+    const uint16_t old_flags = *flags_ptr;
+    const bool was_scriptable = (old_flags & 0x10u) != 0;
+    if (enable) {
+        *flags_ptr = static_cast<uint16_t>(old_flags | 0x10u);
+    } else {
+        *flags_ptr = static_cast<uint16_t>(old_flags & ~0x10u);
+    }
+    g_api.pushboolean(L, was_scriptable ? 1 : 0);
+    return 1;
+}
+
+int l_gethiddenproperty(lua_State* L) {
+    void* cd = get_instance_class_desc(L, 1);
+    const std::string prop = to_std_string(L, 2);
+    MemberEntry* entry = find_instance_member(cd, prop);
+    if (!entry || entry->kind != 0 || !entry->desc) {
+        if (g_api.error) {
+            push_std_string(L, prop + " is not a valid property");
+            g_api.error(L);
+        }
+        g_api.pushnil(L);
+        return 1;
+    }
+    auto* flags_ptr = reinterpret_cast<uint16_t*>(
+        reinterpret_cast<uintptr_t>(entry->desc) + rbx::offsets::reflection::prop_flags);
+    const uint16_t old_flags = *flags_ptr;
+    const bool was_hidden = (old_flags & 0x10u) == 0;
+    if (was_hidden) *flags_ptr = static_cast<uint16_t>(old_flags | 0x10u);
+    const bool ok = safe_get_prop(L, 1, prop.c_str());
+    *flags_ptr = old_flags;
+    if (!ok) {
+        if (g_api.error) {
+            push_std_string(L, "failed to read hidden property " + prop);
+            g_api.error(L);
+        }
+        g_api.pushnil(L);
+        return 1;
+    }
+    g_api.pushboolean(L, was_hidden ? 1 : 0);
+    return 2;
+}
+
+int l_sethiddenproperty(lua_State* L) {
+    void* cd = get_instance_class_desc(L, 1);
+    const std::string prop = to_std_string(L, 2);
+    MemberEntry* entry = find_instance_member(cd, prop);
+    if (!entry || entry->kind != 0 || !entry->desc) {
+        if (g_api.error) {
+            push_std_string(L, prop + " is not a valid property");
+            g_api.error(L);
+        }
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
+    auto* flags_ptr = reinterpret_cast<uint16_t*>(
+        reinterpret_cast<uintptr_t>(entry->desc) + rbx::offsets::reflection::prop_flags);
+    const uint16_t old_flags = *flags_ptr;
+    const bool was_hidden = (old_flags & 0x10u) == 0;
+    if (was_hidden) *flags_ptr = static_cast<uint16_t>(old_flags | 0x10u);
+    const bool ok = safe_set_prop(L, 1, 3, prop.c_str());
+    *flags_ptr = old_flags;
+    if (!ok && g_api.error) {
+        push_std_string(L, "failed to write hidden property " + prop);
+        g_api.error(L);
+    }
+    g_api.pushboolean(L, was_hidden ? 1 : 0);
+    return 1;
+}
+
+int collect_properties_impl(lua_State* L, bool hidden_only) {
+    g_api.createtable(L, 0, 16);
+    void* cd = get_instance_class_desc(L, 1);
+    if (!cd) return 1;
+
+    const uintptr_t map_addr = reinterpret_cast<uintptr_t>(cd) + rbx::offsets::reflection::cd_member_map;
+    const uint32_t count = *reinterpret_cast<const uint32_t*>(map_addr + 0x00);
+    const uint8_t* buckets = *reinterpret_cast<const uint8_t* const*>(map_addr + 0x20);
+    if (!buckets || count == 0 || count > 8192) return 1;
+
+    using FindMemberFn = MemberEntry* (*)(void*, const void* const*);
+    auto find_fn = resolve<FindMemberFn>(g_api.base, rbx::offsets::reflection::find_member);
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const void* name_ptr = *reinterpret_cast<const void* const*>(buckets + static_cast<size_t>(i) * 16 + 0x08);
+        if (!name_ptr) continue;
+        MemberEntry* entry = find_fn(reinterpret_cast<void*>(map_addr), &name_ptr);
+        if (!entry || entry->kind != 0 || !entry->desc) continue;
+
+        auto* flags_ptr = reinterpret_cast<uint16_t*>(
+            reinterpret_cast<uintptr_t>(entry->desc) + rbx::offsets::reflection::prop_flags);
+        const uint16_t old_flags = *flags_ptr;
+        const bool is_hidden = (old_flags & 0x10u) == 0;
+        if (hidden_only != is_hidden) continue;
+
+        const auto* name_str = *reinterpret_cast<const std::string* const*>(
+            reinterpret_cast<uintptr_t>(entry->desc) + rbx::offsets::reflection::desc_name);
+        if (!name_str || name_str->empty() || name_str->size() > 128) continue;
+
+        if (is_hidden) *flags_ptr = static_cast<uint16_t>(old_flags | 0x10u);
+        const bool ok = safe_get_prop(L, 1, name_str->c_str());
+        *flags_ptr = old_flags;
+        if (ok) {
+            g_api.setfield(L, -2, name_str->c_str());
+        }
+    }
+    return 1;
+}
+
+int l_getproperties(lua_State* L) {
+    return collect_properties_impl(L, false);
+}
+
+int l_gethiddenproperties(lua_State* L) {
+    return collect_properties_impl(L, true);
+}
+
+// ---------------------------------------------------------------------------
+// FastFlags & FPS Cap
+// ---------------------------------------------------------------------------
+
+void* find_flog_var(const std::string& name) {
+    if (!g_api.base || name.empty()) return nullptr;
+    void** reg_ptr = resolve<void**>(g_api.base, rbx::offsets::flog::var_registry_ptr);
+    void* registry = reg_ptr ? *reg_ptr : nullptr;
+    if (!registry) return nullptr;
+    using FindFn = void* (*)(void*, const std::string*);
+    void* entry = resolve<FindFn>(g_api.base, rbx::offsets::flog::var_registry_find)(registry, &name);
+    if (!entry) return nullptr;
+    return *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(entry) + 0x28);
+}
+
+const char* flog_type_to_str(int t) noexcept {
+    switch (t) {
+        case 1: return "log";
+        case 2: return "string";
+        case 3: return "int";
+        case 4: return "flag";
+        default: return nullptr;
+    }
+}
+
+int l_getfflagtype(lua_State* L) {
+    const std::string name = to_std_string(L, 1);
+    void* var = find_flog_var(name);
+    if (!var) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    void* const* vt = *reinterpret_cast<void* const* const*>(var);
+    if (!vt) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    using GetTypeFn = int (*)(void*);
+    const int t = reinterpret_cast<GetTypeFn>(vt[0xc8 / 8])(var);
+    const char* s = flog_type_to_str(t);
+    if (s) {
+        g_api.pushstring(L, s);
+    } else {
+        g_api.pushnil(L);
+    }
+    return 1;
+}
+
+int l_getfflag(lua_State* L) {
+    const std::string name = to_std_string(L, 1);
+    void* var = find_flog_var(name);
+    if (!var) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    void* const* vt = *reinterpret_cast<void* const* const*>(var);
+    if (!vt) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    using GetStrFn = std::string (*)(void*);
+    const std::string val = reinterpret_cast<GetStrFn>(vt[0x68 / 8])(var);
+    push_std_string(L, val);
+    return 1;
+}
+
+int l_setfflag(lua_State* L) {
+    const std::string name = to_std_string(L, 1);
+    const std::string val = to_std_string(L, 2);
+    using SetStrFn = bool (*)(const std::string*, const std::string*, int, int, int);
+    // Use registry variable lookup + vtable if available, fallback cleanly
+    if (g_api.base) {
+        auto* fn = resolve<SetStrFn>(g_api.base, rbx::offsets::flog::var_set_str);
+        if (fn) {
+            const bool ok = fn(&name, &val, 0, 0, 0);
+            g_api.pushboolean(L, ok ? 1 : 0);
+            return 1;
+        }
+    }
+    g_api.pushboolean(L, 0);
+    return 1;
+}
+
+std::atomic<int32_t> g_configured_fps{60};
+
+int l_setfpscap(lua_State* L) {
+    int32_t cap = static_cast<int32_t>(g_api.tonumberx(L, 1, nullptr));
+    if (cap < 0) cap = 0;
+    g_configured_fps.store(cap, std::memory_order_relaxed);
+    if (g_api.base) {
+        *resolve<int32_t*>(g_api.base, rbx::offsets::task_scheduler::target_fps_fflag) = cap;
+        void* const* ts_ptr = resolve<void* const*>(g_api.base, rbx::offsets::task_scheduler::singleton_ptr);
+        if (ts_ptr && *ts_ptr) {
+            *reinterpret_cast<int32_t*>(
+                reinterpret_cast<uintptr_t>(*ts_ptr) + rbx::offsets::task_scheduler::fps_cap) = cap;
+        }
+    }
+    return 0;
+}
+
+int l_getfpscap(lua_State* L) {
+    g_api.pushinteger(L, g_configured_fps.load(std::memory_order_relaxed));
+    return 1;
+}
+
 void run_lua_chunk(lua_State* L_vm, const char* name, const char* source) {
     std::string bc;
     if (!compile_luau(source, bc)) {
@@ -2615,8 +3575,19 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "getthreadidentity", l_getthreadidentity);
     register_fn(L_vm, -1, "setthreadidentity", l_setthreadidentity);
     register_fn(L_vm, -1, "isrbxactive", l_isrbxactive);
+    register_fn(L_vm, -1, "isourthread", l_isourthread);
+    register_fn(L_vm, -1, "getscriptfromthread", l_getscriptfromthread);
+    register_fn(L_vm, -1, "gethwid", l_gethwid);
+    register_fn(L_vm, -1, "setfpscap", l_setfpscap);
+    register_fn(L_vm, -1, "getfpscap", l_getfpscap);
+    register_fn(L_vm, -1, "getfflag", l_getfflag);
+    register_fn(L_vm, -1, "getfflagtype", l_getfflagtype);
+    register_fn(L_vm, -1, "setfflag", l_setfflag);
 
     register_fn(L_vm, -1, "loadstring", l_loadstring);
+    register_fn(L_vm, -1, "__alterror_compile_luau", l_compile_luau_helper);
+    register_fn(L_vm, -1, "__alterror_load_bytecode", l_load_bytecode_helper);
+    register_fn(L_vm, -1, "getfunctionhash", l_getfunctionhash);
     register_fn(L_vm, -1, "iscclosure", l_iscclosure);
     register_fn(L_vm, -1, "islclosure", l_islclosure);
     register_fn(L_vm, -1, "isexecutorclosure", l_isexecutorclosure);
@@ -2641,8 +3612,16 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "getgc", l_getgc);
     register_fn(L_vm, -1, "filtergc", l_filtergc);
     register_fn(L_vm, -1, "getinstances", l_getinstances);
+    register_fn(L_vm, -1, "isscriptable", l_isscriptable);
+    register_fn(L_vm, -1, "setscriptable", l_setscriptable);
+    register_fn(L_vm, -1, "gethiddenproperty", l_gethiddenproperty);
+    register_fn(L_vm, -1, "sethiddenproperty", l_sethiddenproperty);
+    register_fn(L_vm, -1, "getproperties", l_getproperties);
+    register_fn(L_vm, -1, "gethiddenproperties", l_gethiddenproperties);
     register_fn(L_vm, -1, "__alterror_debug_setsafeenv", l_debug_setsafeenv);
     register_fn(L_vm, -1, "__alterror_debug_getsafeenv", l_debug_getsafeenv);
+    register_fn(L_vm, -1, "__alterror_debug_setname", l_debug_setname);
+    register_fn(L_vm, -1, "__alterror_debug_setinfo", l_debug_setinfo);
     register_fn(L_vm, -1, "__alterror_getclosureenv", l_getclosureenv);
 
     register_fn(L_vm, -1, "__alterror_debug_getupvalue", l_debug_getupvalue);
@@ -2663,6 +3642,16 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "__alterror_httpget", l_httpget);
     register_fn(L_vm, -1, "__alterror_httppost", l_httppost);
     register_fn(L_vm, -1, "request", l_request);
+    register_fn(L_vm, -1, "__alterror_ws_connect", l_ws_connect);
+    register_fn(L_vm, -1, "__alterror_ws_send", l_ws_send);
+    register_fn(L_vm, -1, "__alterror_ws_close", l_ws_close);
+    register_fn(L_vm, -1, "__alterror_ws_poll", l_ws_poll);
+
+    // Regex subtable
+    g_api.createtable(L_vm, 0, 2);
+    register_fn(L_vm, -1, "new", l_regex_new);
+    register_fn(L_vm, -1, "Escape", l_regex_escape);
+    g_api.setfield(L_vm, -2, "Regex");
 
     register_fn(L_vm, -1, "readfile", l_readfile);
     register_fn(L_vm, -1, "writefile", l_writefile);

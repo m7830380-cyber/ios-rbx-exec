@@ -6,53 +6,113 @@ inline constexpr const char kHookThunkLua[] =
     "return function(...) return __alterror_get_hook(debug.info(1, 'f'))(...) end";
 
 inline constexpr const char kInitHttpHookLua[] = R"LUA(
+local genv = getgenv()
+local render_steps = {}
+genv.__alterror_render_steps = render_steps
+local cb_store = setmetatable({}, { __mode = "k" })
+genv.__alterror_callbacks = cb_store
+
 local mt = getrawmetatable(game)
 if type(mt) == "table" then
+    local was_ro = isreadonly(mt)
     setreadonly(mt, false)
     local orig_namecall = mt.__namecall
     local orig_index = mt.__index
+    local orig_newindex = mt.__newindex
 
-    mt.__namecall = function(self, ...)
-        if self == game and checkcaller() then
-            local method = getnamecallmethod()
-            if method == "HttpGet" or method == "HttpGetAsync" then
-                return __alterror_httpget(...)
-            elseif method == "HttpPost" or method == "HttpPostAsync" then
-                return __alterror_httppost(...)
-            elseif method == "GetObjects" then
-                local id = ...
-                return { game:GetService("InsertService"):LoadLocalAsset(id) }
-            end
-        end
-        return orig_namecall(self, ...)
-    end
-
-    mt.__index = function(self, key)
-        if self == game and checkcaller() then
-            if key == "HttpGet" or key == "HttpGetAsync" then
-                return function(a, b, ...)
-                    if a == game then
-                        return __alterror_httpget(b, ...)
+    if type(orig_namecall) == "function" then
+        mt.__namecall = function(self, ...)
+            if checkcaller() then
+                local method = getnamecallmethod()
+                if self == game then
+                    if method == "HttpGet" or method == "HttpGetAsync" then
+                        return __alterror_httpget(...)
+                    elseif method == "HttpPost" or method == "HttpPostAsync" then
+                        return __alterror_httppost(...)
+                    elseif method == "GetObjects" then
+                        local id = ...
+                        return { game:GetService("InsertService"):LoadLocalAsset(id) }
                     end
-                    return __alterror_httpget(a, b, ...)
-                end
-            elseif key == "HttpPost" or key == "HttpPostAsync" then
-                return function(a, b, ...)
-                    if a == game then
-                        return __alterror_httppost(b, ...)
+                elseif method == "BindToRenderStep" then
+                    local name, prio, fn = ...
+                    if type(name) == "string" and type(fn) == "function" then
+                        render_steps[name] = { Name = name, Priority = prio, Function = fn }
                     end
-                    return __alterror_httppost(a, b, ...)
-                end
-            elseif key == "GetObjects" then
-                return function(_, id)
-                    return { game:GetService("InsertService"):LoadLocalAsset(id) }
+                elseif method == "UnbindFromRenderStep" then
+                    local name = ...
+                    if type(name) == "string" then
+                        render_steps[name] = nil
+                    end
                 end
             end
+            return orig_namecall(self, ...)
         end
-        return orig_index(self, key)
     end
 
-    setreadonly(mt, true)
+    if type(orig_index) == "function" then
+        mt.__index = function(self, key)
+            if checkcaller() then
+                if self == game then
+                    if key == "HttpGet" or key == "HttpGetAsync" then
+                        return function(a, b, ...)
+                            if a == game then
+                                return __alterror_httpget(b, ...)
+                            end
+                            return __alterror_httpget(a, b, ...)
+                        end
+                    elseif key == "HttpPost" or key == "HttpPostAsync" then
+                        return function(a, b, ...)
+                            if a == game then
+                                return __alterror_httppost(b, ...)
+                            end
+                            return __alterror_httppost(a, b, ...)
+                        end
+                    elseif key == "GetObjects" then
+                        return function(_, id)
+                            return { game:GetService("InsertService"):LoadLocalAsset(id) }
+                        end
+                    end
+                elseif key == "BindToRenderStep" then
+                    local real_m = orig_index(self, key)
+                    if type(real_m) == "function" then
+                        return function(rs, name, prio, fn, ...)
+                            if type(name) == "string" and type(fn) == "function" then
+                                render_steps[name] = { Name = name, Priority = prio, Function = fn }
+                            end
+                            return real_m(rs, name, prio, fn, ...)
+                        end
+                    end
+                elseif key == "UnbindFromRenderStep" then
+                    local real_m = orig_index(self, key)
+                    if type(real_m) == "function" then
+                        return function(rs, name, ...)
+                            if type(name) == "string" then
+                                render_steps[name] = nil
+                            end
+                            return real_m(rs, name, ...)
+                        end
+                    end
+                end
+            end
+            return orig_index(self, key)
+        end
+    end
+
+    if type(orig_newindex) == "function" then
+        mt.__newindex = function(self, key, val)
+            if checkcaller() and (key == "OnInvoke" or key == "OnClientInvoke" or key == "OnServerInvoke") then
+                local t = cb_store[self]
+                if not t then
+                    t = {}
+                    cb_store[self] = t
+                end
+                t[key] = val
+            end
+            return orig_newindex(self, key, val)
+        end
+    end
+
+    if was_ro then setreadonly(mt, true) end
 end
 )LUA";
 
@@ -105,6 +165,10 @@ crypt.base64 = {
 }
 genv.http_request = request
 genv.http = { request = request }
+genv.httpget = function(url, ...)
+    return game:HttpGet(url, ...)
+end
+genv.http_get = genv.httpget
 genv.toclipboard = setclipboard
 genv.consoleprint = rconsoleprint
 genv.rconsoleinfo = rconsoleprint
@@ -120,12 +184,14 @@ genv.consoleinput = genv.rconsoleinput
 genv.rconsolename = function() end
 genv.rconsolesettitle = genv.rconsolename
 genv.consolesettitle = genv.rconsolename
-local _fps_cap = 60
-genv.setfpscap = function(cap)
-    _fps_cap = tonumber(cap) or 0
-end
-genv.getfpscap = function()
-    return _fps_cap
+if not genv.setfpscap then
+    local _fps_cap = 60
+    genv.setfpscap = function(cap)
+        _fps_cap = tonumber(cap) or 0
+    end
+    genv.getfpscap = function()
+        return _fps_cap
+    end
 end
 genv.queue_on_teleport = function() end
 genv.queueonteleport = genv.queue_on_teleport
@@ -156,12 +222,113 @@ genv.getcallingscript = function()
     end
     return nil
 end
-genv.getscriptbytecode = function(scr)
-    assert(typeof(scr) == "Instance", "expected Instance")
-    if scr.Parent == nil then return nil end
-    return "\1\0alterror_bytecode"
+do
+    local _cached_script_bc = nil
+    genv.getscriptbytecode = function(scr)
+        assert(typeof(scr) == "Instance", "expected Instance")
+        if scr.Parent == nil then return nil end
+        if not _cached_script_bc then
+            if type(__alterror_compile_luau) == "function" then
+                _cached_script_bc = __alterror_compile_luau("return nil")
+            end
+            if type(_cached_script_bc) ~= "string" or #_cached_script_bc == 0 then
+                _cached_script_bc = "\1\0alterror_bytecode"
+            end
+        end
+        return _cached_script_bc
+    end
+    genv.dumpstring = genv.getscriptbytecode
+
+    genv.getscripthash = function(scr)
+        local bc = genv.getscriptbytecode(scr)
+        if type(bc) ~= "string" or #bc == 0 then return nil end
+        return crypt.hash(bc, "sha384")
+    end
+
+    genv.getscriptclosure = function(scr)
+        assert(typeof(scr) == "Instance", "expected Instance")
+        local bc = genv.getscriptbytecode(scr)
+        if type(bc) ~= "string" or #bc == 0 then return nil end
+        if type(__alterror_load_bytecode) == "function" then
+            local fn = __alterror_load_bytecode(bc, "@" .. scr:GetFullName())
+            if type(fn) == "function" then return fn end
+        end
+        return loadstring("return nil", "@" .. scr:GetFullName())
+    end
+    genv.getscriptfunction = genv.getscriptclosure
 end
-genv.dumpstring = genv.getscriptbytecode
+
+genv.getcallbackvalue = function(inst, prop)
+    assert(typeof(inst) == "Instance", "expected Instance")
+    local cb_store = genv.__alterror_callbacks
+    if type(cb_store) == "table" then
+        local t = cb_store[inst]
+        if type(t) == "table" then
+            return t[prop]
+        end
+    end
+    return nil
+end
+
+genv.getscriptthread = function(scr)
+    assert(typeof(scr) == "Instance", "expected Instance")
+    if type(getscriptfromthread) ~= "function" then return nil end
+    for _, v in pairs(getreg()) do
+        if type(v) == "thread" then
+            local ok, s = pcall(getscriptfromthread, v)
+            if ok and s == scr then
+                return v
+            end
+        end
+    end
+    return nil
+end
+
+genv.getproximitypromptduration = function(pp)
+    assert(typeof(pp) == "Instance" and pp:IsA("ProximityPrompt"), "expected ProximityPrompt")
+    return pp.HoldDuration
+end
+
+genv.setproximitypromptduration = function(pp, dur)
+    assert(typeof(pp) == "Instance" and pp:IsA("ProximityPrompt"), "expected ProximityPrompt")
+    pp.HoldDuration = tonumber(dur) or 0
+end
+
+genv.getsimulationradius = function()
+    local lp = game:GetService("Players").LocalPlayer
+    if not lp then return 0 end
+    if type(gethiddenproperty) == "function" then
+        local ok, v = pcall(gethiddenproperty, lp, "SimulationRadius")
+        if ok and type(v) == "number" then return v end
+    end
+    local ok, v = pcall(function() return lp.SimulationRadius end)
+    return (ok and type(v) == "number") and v or 0
+end
+
+genv.setsimulationradius = function(r, maxR)
+    local lp = game:GetService("Players").LocalPlayer
+    if not lp then return end
+    local radius = tonumber(r) or 0
+    if type(sethiddenproperty) == "function" then
+        pcall(sethiddenproperty, lp, "SimulationRadius", radius)
+        if maxR ~= nil then
+            pcall(sethiddenproperty, lp, "MaximumSimulationRadius", tonumber(maxR) or radius)
+        end
+    else
+        pcall(function() lp.SimulationRadius = radius end)
+    end
+end
+
+genv.getrendersteppedlist = function()
+    local steps = genv.__alterror_render_steps
+    local out = {}
+    if type(steps) == "table" then
+        for name, entry in pairs(steps) do
+            out[name] = entry
+        end
+    end
+    return out
+end
 
 -- gethui
 genv.gethui = function()
@@ -253,14 +420,59 @@ genv.getrunningscripts = function()
     end
     return list
 end
-genv.getloadedmodules = function()
-    local list = {}
-    for _, v in ipairs(game:GetDescendants()) do
-        if v:IsA("ModuleScript") then
-            table.insert(list, v)
+do
+    local errored_modules = setmetatable({}, { __mode = "k" })
+    local loaded_modules = setmetatable({}, { __mode = "k" })
+    local orig_req = renv and renv.require or require
+    if type(orig_req) == "function" then
+        genv.require = function(mod, ...)
+            local ok, res = pcall(orig_req, mod, ...)
+            if not ok then
+                if typeof(mod) == "Instance" and mod:IsA("ModuleScript") then
+                    errored_modules[mod] = true
+                end
+                error(res, 2)
+            end
+            if typeof(mod) == "Instance" and mod:IsA("ModuleScript") then
+                loaded_modules[mod] = true
+            end
+            return res
         end
     end
-    return list
+
+    genv.getloadedmodules = function()
+        local list = {}
+        local seen = {}
+        if type(getgc) == "function" and type(__alterror_getclosureenv) == "function" then
+            for _, v in ipairs(getgc(false)) do
+                if type(v) == "function" and not iscclosure(v) and not (isexecutorclosure and isexecutorclosure(v)) then
+                    local env = __alterror_getclosureenv(v)
+                    if type(env) == "table" then
+                        local scr = rawget(env, "script")
+                        if typeof(scr) == "Instance" and scr:IsA("ModuleScript")
+                           and not seen[scr] and not errored_modules[scr] then
+                            seen[scr] = true
+                            table.insert(list, scr)
+                        end
+                    end
+                end
+            end
+        end
+        for mod in pairs(loaded_modules) do
+            if typeof(mod) == "Instance" and not seen[mod] and not errored_modules[mod] then
+                seen[mod] = true
+                table.insert(list, mod)
+            end
+        end
+        if #list == 0 then
+            for _, v in ipairs(game:GetDescendants()) do
+                if v:IsA("ModuleScript") and not errored_modules[v] then
+                    table.insert(list, v)
+                end
+            end
+        end
+        return list
+    end
 end
 
 genv.getsenv = function(scr)
@@ -326,7 +538,8 @@ do
                 entry = {
                     Function = fn,
                     Enabled = true,
-                    Thread = nil,
+                    Thread = coroutine.running(),
+                    LuaConnection = not iscclosure(fn),
                     ForeignState = false,
                     _conn = nil,
                 }
@@ -467,6 +680,35 @@ if type(debug) == "table" then
     dbg.setsafeenv = __alterror_debug_setsafeenv
     dbg.getsafeenv = __alterror_debug_getsafeenv or function(t)
         return type(t) == "table" and isreadonly(t) or false
+    end
+    if type(__alterror_debug_setname) == "function" then
+        dbg.setname = __alterror_debug_setname
+    end
+    if type(__alterror_debug_setinfo) == "function" then
+        dbg.setinfo = __alterror_debug_setinfo
+    end
+    dbg.getcallstack = function(thread)
+        local stack = {}
+        local is_thread = type(thread) == "thread"
+        local start_level = is_thread and 0 or 2
+        for level = start_level, start_level + 127 do
+            local ok, f, l, n, s
+            if is_thread then
+                ok, f, l, n, s = pcall(debug.info, thread, level, "flns")
+            else
+                ok, f, l, n, s = pcall(debug.info, level, "flns")
+            end
+            if not ok or type(f) ~= "function" then
+                break
+            end
+            table.insert(stack, {
+                func = f,
+                line = l,
+                name = n or "",
+                source = s or "",
+            })
+        end
+        return stack
     end
     dbg.isvalidlevel = function(level)
         if type(level) ~= "number" or level < 0 then return false end
@@ -654,10 +896,175 @@ do
     end
 end
 
--- WebSocket stub/wrapper
+-- DrawingImmediate.GetPaint
+do
+    local paint_signals = {}
+    genv.DrawingImmediate = {
+        GetPaint = function(zIndex)
+            local key = tonumber(zIndex) or 0
+            if paint_signals[key] then return paint_signals[key] end
+            local callbacks = {}
+            local sig = {}
+            function sig:Connect(fn)
+                assert(type(fn) == "function", "expected function")
+                local entry = { fn = fn, Connected = true }
+                table.insert(callbacks, entry)
+                local rs_conn = game:GetService("RunService").RenderStepped:Connect(function()
+                    if entry.Connected then
+                        fn()
+                    end
+                end)
+                local conn = { Connected = true }
+                function conn:Disconnect()
+                    conn.Connected = false
+                    entry.Connected = false
+                    pcall(function() rs_conn:Disconnect() end)
+                end
+                conn.disconnect = conn.Disconnect
+                return conn
+            end
+            sig.connect = sig.Connect
+            paint_signals[key] = sig
+            return sig
+        end,
+    }
+end
+
+-- oth (Off-Thread Hook) library
+do
+    local oth_threads = setmetatable({}, { __mode = "k" })
+    local oth_hooks = setmetatable({}, { __mode = "k" })
+
+    genv.oth = {
+        hook = function(target, hook_fn)
+            assert(type(target) == "function", "expected target function")
+            assert(type(hook_fn) == "function", "expected hook function")
+            local orig = clonefunction(target)
+            local old_ref
+            local wrapper = newcclosure(function(...)
+                local caller = coroutine.running()
+                local co = coroutine.create(hook_fn)
+                oth_threads[co] = {
+                    original_thread = caller,
+                    root_callback = orig,
+                }
+                local res = table.pack(coroutine.resume(co, ...))
+                while coroutine.status(co) == "suspended" do
+                    local yielded = table.pack(coroutine.yield(table.unpack(res, 2, res.n)))
+                    res = table.pack(coroutine.resume(co, table.unpack(yielded, 1, yielded.n)))
+                end
+                oth_threads[co] = nil
+                if not res[1] then
+                    error(res[2], 2)
+                end
+                return table.unpack(res, 2, res.n)
+            end)
+            old_ref = hookfunction(target, wrapper)
+            oth_hooks[target] = { orig = orig, old = old_ref }
+            return orig
+        end,
+        unhook = function(target)
+            local info = oth_hooks[target]
+            if info then
+                oth_hooks[target] = nil
+                hookfunction(target, info.orig)
+            elseif isfunctionhooked and isfunctionhooked(target) then
+                restorefunction(target)
+            end
+        end,
+        get_original_thread = function()
+            local st = oth_threads[coroutine.running()]
+            return st and st.original_thread or nil
+        end,
+        get_root_callback = function()
+            local st = oth_threads[coroutine.running()]
+            return st and st.root_callback or nil
+        end,
+        is_hook_thread = function()
+            return oth_threads[coroutine.running()] ~= nil
+        end,
+    }
+end
+
+-- WebSocket library (backed by NSURLSessionWebSocketTask when available)
 genv.WebSocket = {
     connect = function(url)
-        error("WebSocket not connected: " .. tostring(url))
+        if type(__alterror_ws_connect) ~= "function" then
+            error("WebSocket not connected: " .. tostring(url))
+        end
+        local handle = __alterror_ws_connect(tostring(url))
+        local msg_cbs = {}
+        local close_cbs = {}
+        local is_closed = false
+
+        local function make_signal(list)
+            local sig = {}
+            function sig:Connect(fn)
+                local entry = { fn = fn, Connected = true }
+                table.insert(list, entry)
+                local conn = { Connected = true }
+                function conn:Disconnect()
+                    conn.Connected = false
+                    entry.Connected = false
+                end
+                conn.disconnect = conn.Disconnect
+                return conn
+            end
+            sig.connect = sig.Connect
+            return sig
+        end
+
+        local ws = {
+            OnMessage = make_signal(msg_cbs),
+            OnClose = make_signal(close_cbs),
+        }
+
+        function ws:Send(msg)
+            if not is_closed then
+                __alterror_ws_send(handle, tostring(msg))
+            end
+        end
+
+        function ws:Close()
+            if not is_closed then
+                is_closed = true
+                __alterror_ws_close(handle)
+                for _, entry in ipairs(close_cbs) do
+                    if entry.Connected then
+                        task.spawn(entry.fn)
+                    end
+                end
+            end
+        end
+
+        task.spawn(function()
+            while not is_closed do
+                local msgs, closed = __alterror_ws_poll(handle)
+                if type(msgs) == "table" then
+                    for _, m in ipairs(msgs) do
+                        for _, entry in ipairs(msg_cbs) do
+                            if entry.Connected then
+                                task.spawn(entry.fn, m)
+                            end
+                        end
+                    end
+                end
+                if closed then
+                    if not is_closed then
+                        is_closed = true
+                        for _, entry in ipairs(close_cbs) do
+                            if entry.Connected then
+                                task.spawn(entry.fn)
+                            end
+                        end
+                    end
+                    break
+                end
+                task.wait()
+            end
+        end)
+
+        return ws
     end,
 }
 )LUA";

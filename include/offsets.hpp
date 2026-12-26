@@ -22,6 +22,23 @@ namespace task_scheduler {
 
     inline constexpr uintptr_t job_ctor        = 0x2b98134;
     inline constexpr size_t    job_name        = 0x18;      // libc++ std::string
+    inline constexpr size_t    fps_cap         = 0x114;     // int32_t FPS cap
+    inline constexpr uintptr_t target_fps_fflag= 0x6513980; // int32_t DFInt::TaskSchedulerTargetFps
+}
+
+namespace reflection {
+    inline constexpr uintptr_t rbx_name_lookup = 0x2b4ea2c; // const RBX::Name* lookup(const char*, size_t)
+    inline constexpr uintptr_t find_member     = 0x23c1aec; // MemberEntry* find(void* cd_1e0, const RBX::Name* const*)
+    inline constexpr size_t    cd_member_map   = 0x1e0;     // ClassDescriptor + 0x1e0
+    inline constexpr size_t    desc_name       = 0x08;      // Descriptor + 0x8 -> const std::string*
+    inline constexpr size_t    prop_flags      = 0xb2;      // uint16_t flags (bit 4 = 0x10 isScriptable)
+}
+
+namespace flog {
+    inline constexpr uintptr_t var_registry_ptr  = 0x67d5140; // VariableRegistry**
+    inline constexpr uintptr_t var_registry_find = 0x7af5c;     // Entry* find(VariableRegistry*, const std::string*)
+    inline constexpr uintptr_t var_get_str       = 0x2be16f4;
+    inline constexpr uintptr_t var_set_str       = 0x2be1734;
 }
 
 namespace whsj {

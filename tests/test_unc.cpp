@@ -31,8 +31,10 @@
 #include <execinfo.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <random>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <unistd.h>
@@ -1519,6 +1521,8 @@ int l_request(lua_State* L) {
     std::string url, body_data;
     std::vector<std::pair<std::string, std::string>> query_args;
     std::vector<std::pair<std::string, std::string>> req_headers;
+    req_headers.push_back({"user-agent", "Alterror/1.0 (iOS)"});
+    req_headers.push_back({"alterror-fingerprint", "Alterror-Host-1.0"});
     if (lua_istable(L, 1)) {
         lua_getfield(L, 1, "Url");
         if (lua_isstring(L, -1)) url = lua_tostring(L, -1);
@@ -1578,7 +1582,469 @@ int l_request(lua_State* L) {
     lua_pushinteger(L, 200); lua_setfield(L, -2, "StatusCode");
     lua_pushstring(L, "OK"); lua_setfield(L, -2, "StatusMessage");
     lua_pushlstring(L, json.data(), json.size()); lua_setfield(L, -2, "Body");
-    lua_newtable(L); lua_setfield(L, -2, "Headers");
+    lua_newtable(L);
+    lua_pushstring(L, "application/json"); lua_setfield(L, -2, "content-type");
+    lua_setfield(L, -2, "Headers");
+    return 1;
+}
+
+int l_httpget_mock(lua_State* L) {
+    const char* u = luaL_optstring(L, 1, "");
+    lua_newtable(L);
+    lua_pushstring(L, u);
+    lua_setfield(L, -2, "Url");
+    lua_replace(L, 1);
+    l_request(L);
+    lua_getfield(L, -1, "Body");
+    return 1;
+}
+
+void serialize_proto(std::string& out, const Proto* p) {
+    if (!p) return;
+    out.push_back(static_cast<char>(p->nups));
+    out.push_back(static_cast<char>(p->numparams));
+    out.push_back(static_cast<char>(p->is_vararg));
+    out.push_back(static_cast<char>(p->maxstacksize));
+    const int32_t sizecode = p->sizecode;
+    out.append(reinterpret_cast<const char*>(&sizecode), sizeof(sizecode));
+    if (p->code && sizecode > 0) {
+        out.append(reinterpret_cast<const char*>(p->code), static_cast<size_t>(sizecode) * sizeof(Instruction));
+    }
+    const int32_t sizek = p->sizek;
+    out.append(reinterpret_cast<const char*>(&sizek), sizeof(sizek));
+    if (p->k && sizek > 0) {
+        for (int32_t i = 0; i < sizek; ++i) {
+            const TValue& tv = p->k[i];
+            const int32_t tt = tv.tt;
+            out.append(reinterpret_cast<const char*>(&tt), sizeof(tt));
+            if (tt == LUA_TBOOLEAN) {
+                out.push_back(tv.value.b ? 1 : 0);
+            } else if (tt == LUA_TNUMBER) {
+                out.append(reinterpret_cast<const char*>(&tv.value.n), sizeof(double));
+            } else if (tt == LUA_TVECTOR) {
+                out.append(reinterpret_cast<const char*>(tv.value.v), sizeof(float) * 3);
+            } else if (tt == LUA_TSTRING) {
+                const TString* ts = tsvalue(&tv);
+                const uint32_t len = ts ? ts->len : 0;
+                out.append(reinterpret_cast<const char*>(&len), sizeof(len));
+                if (ts && len > 0) out.append(getstr(ts), len);
+            }
+        }
+    }
+    const int32_t sizep = p->sizep;
+    out.append(reinterpret_cast<const char*>(&sizep), sizeof(sizep));
+    for (int32_t i = 0; i < sizep; ++i) {
+        serialize_proto(out, p->p[i]);
+    }
+}
+
+int l_getfunctionhash(lua_State* L) {
+    if (lua_type(L, 1) != LUA_TFUNCTION || lua_iscfunction(L, 1)) {
+        luaL_error(L, "expected Lua closure for getfunctionhash");
+        return 0;
+    }
+    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+    if (!cl || !cl->l.p) {
+        lua_pushnil(L);
+        return 1;
+    }
+    std::string raw;
+    serialize_proto(raw, cl->l.p);
+    static const char kHex[] = "0123456789abcdef";
+    std::string hex;
+#ifdef __APPLE__
+    uint8_t digest[CC_SHA384_DIGEST_LENGTH]{};
+    CC_SHA384(raw.data(), static_cast<CC_LONG>(raw.size()), digest);
+    hex.reserve(sizeof(digest) * 2);
+    for (uint8_t b : digest) {
+        hex.push_back(kHex[(b >> 4) & 0xf]);
+        hex.push_back(kHex[b & 0xf]);
+    }
+#else
+    hex.assign(96, '0');
+#endif
+    lua_pushlstring(L, hex.data(), hex.size());
+    return 1;
+}
+
+int l_debug_setname(lua_State* L) {
+    if (lua_type(L, 1) != LUA_TFUNCTION || lua_iscfunction(L, 1)) return 0;
+    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+    Proto* p = cl ? cl->l.p : nullptr;
+    if (!p) return 0;
+    if (lua_isnoneornil(L, 2)) {
+        p->debugname = nullptr;
+        return 0;
+    }
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 2, &len);
+    TString* ts = luaS_newlstr(L, s, len);
+    p->debugname = ts;
+    luaC_barrier(L, p, ts);
+    return 0;
+}
+
+int l_debug_setinfo(lua_State* L) {
+    if (lua_type(L, 1) != LUA_TFUNCTION || lua_iscfunction(L, 1) || !lua_istable(L, 2)) return 0;
+    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+    Proto* p = cl ? cl->l.p : nullptr;
+    if (!p) return 0;
+
+    lua_getfield(L, 2, "name");
+    if (lua_isstring(L, -1)) {
+        size_t len = 0;
+        const char* s = lua_tolstring(L, -1, &len);
+        TString* ts = luaS_newlstr(L, s, len);
+        p->debugname = ts;
+        luaC_barrier(L, p, ts);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, 2, "currentline");
+    if (lua_isnumber(L, -1)) p->linedefined = lua_tointeger(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, 2, "source");
+    if (lua_isstring(L, -1)) {
+        size_t len = 0;
+        const char* s = lua_tolstring(L, -1, &len);
+        TString* ts = luaS_newlstr(L, s, len);
+        p->source = ts;
+        luaC_barrier(L, p, ts);
+    } else {
+        lua_pop(L, 1);
+        lua_getfield(L, 2, "short_src");
+        if (lua_isstring(L, -1)) {
+            size_t len = 0;
+            const char* s = lua_tolstring(L, -1, &len);
+            TString* ts = luaS_newlstr(L, s, len);
+            p->source = ts;
+            luaC_barrier(L, p, ts);
+        }
+    }
+    lua_pop(L, 1);
+    return 0;
+}
+
+int l_isourthread(lua_State* L) {
+    lua_State* target = L;
+    if (lua_gettop(L) >= 1) {
+        if (!lua_isthread(L, 1)) { lua_pushboolean(L, 0); return 1; }
+        target = lua_tothread(L, 1);
+    }
+    lua_pushboolean(L, get_tid(target) >= 8 ? 1 : 0);
+    return 1;
+}
+
+int l_getscriptfromthread(lua_State* L) {
+    lua_State* target = L;
+    if (lua_gettop(L) >= 1) {
+        if (!lua_isthread(L, 1)) { lua_pushnil(L); return 1; }
+        target = lua_tothread(L, 1);
+    }
+    if (!target || get_tid(target) >= 8) {
+        lua_pushnil(L);
+        return 1;
+    }
+    for (CallInfo* ci = target->ci; ci > target->base_ci; --ci) {
+        if (!ttisfunction(ci->func)) continue;
+        Closure* cl = clvalue(ci->func);
+        if (!cl || cl->isC || !cl->env) continue;
+        lua_checkstack(L, 2);
+        luaC_threadbarrier(L);
+        sethvalue(L, L->top, cl->env);
+        incr_top(L);
+        lua_rawgetfield(L, -1, "script");
+        if (!lua_isnil(L, -1)) {
+            lua_remove(L, -2);
+            return 1;
+        }
+        lua_pop(L, 2);
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+int l_gethwid(lua_State* L) {
+    lua_pushstring(L, "Alterror-Host-1.0");
+    return 1;
+}
+
+int l_compile_luau_helper(lua_State* L) {
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    std::string bc;
+    if (!alterror::compile_luau(std::string(s, len), bc)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushlstring(L, bc.data(), bc.size());
+    return 1;
+}
+
+int l_load_bytecode_helper(lua_State* L) {
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    const char* chunk = luaL_optstring(L, 2, "@scriptclosure");
+    std::string bc(s, len);
+    std::string err;
+    if (!decode_and_verify_roblox_bytecode(bc, err)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    if (luau_load(L, chunk, bc.data(), bc.size(), 0) != 0) {
+        lua_pop(L, 1);
+        lua_pushnil(L);
+        return 1;
+    }
+    apply_env(L);
+    return 1;
+}
+
+int l_regex_match(lua_State* L) {
+    if (!lua_istable(L, 1) || !lua_isstring(L, 2)) { lua_pushnil(L); return 1; }
+    lua_getfield(L, 1, "__pattern");
+    const std::string pat = luaL_optstring(L, -1, "");
+    lua_pop(L, 1);
+    const std::string input = lua_tostring(L, 2);
+    try {
+        std::regex re(pat, std::regex_constants::ECMAScript);
+        std::smatch m;
+        if (std::regex_search(input, m, re)) {
+            lua_pushlstring(L, m.str(0).data(), m.str(0).size());
+            return 1;
+        }
+    } catch (...) {}
+    lua_pushnil(L);
+    return 1;
+}
+
+int l_regex_replace(lua_State* L) {
+    if (!lua_istable(L, 1) || !lua_isstring(L, 2) || !lua_isstring(L, 3)) {
+        lua_pushvalue(L, 2);
+        return 1;
+    }
+    lua_getfield(L, 1, "__pattern");
+    const std::string pat = luaL_optstring(L, -1, "");
+    lua_pop(L, 1);
+    const std::string input = lua_tostring(L, 2);
+    const std::string repl = lua_tostring(L, 3);
+    try {
+        std::regex re(pat, std::regex_constants::ECMAScript);
+        const std::string out = std::regex_replace(input, re, repl);
+        lua_pushlstring(L, out.data(), out.size());
+        return 1;
+    } catch (...) {
+        lua_pushvalue(L, 2);
+        return 1;
+    }
+}
+
+int l_regex_match_many(lua_State* L) {
+    lua_newtable(L);
+    if (!lua_istable(L, 1) || !lua_isstring(L, 2)) return 1;
+    lua_getfield(L, 1, "__pattern");
+    const std::string pat = luaL_optstring(L, -1, "");
+    lua_pop(L, 1);
+    const std::string input = lua_tostring(L, 2);
+    try {
+        std::regex re(pat, std::regex_constants::ECMAScript);
+        int idx = 1;
+        for (std::sregex_iterator it(input.begin(), input.end(), re), end; it != end; ++it) {
+            const std::string m = it->str(0);
+            lua_pushlstring(L, m.data(), m.size());
+            lua_rawseti(L, -2, idx++);
+        }
+    } catch (...) {}
+    return 1;
+}
+
+int l_regex_new(lua_State* L) {
+    const std::string pat = luaL_checkstring(L, 1);
+    try {
+        std::regex re(pat, std::regex_constants::ECMAScript);
+        (void)re;
+    } catch (const std::regex_error& e) {
+        luaL_error(L, "%s", e.what());
+        return 0;
+    }
+    lua_newtable(L);
+    lua_pushlstring(L, pat.data(), pat.size()); lua_setfield(L, -2, "__pattern");
+    reg_fn(L, -1, "Match", l_regex_match);
+    reg_fn(L, -1, "Replace", l_regex_replace);
+    reg_fn(L, -1, "MatchMany", l_regex_match_many);
+    return 1;
+}
+
+int l_regex_escape(lua_State* L) {
+    const std::string s = luaL_checkstring(L, 1);
+    std::string out;
+    static constexpr const char kMeta[] = "\\^$.|?*+()[]{}";
+    for (char ch : s) {
+        if (std::strchr(kMeta, ch) != nullptr) out.push_back('\\');
+        out.push_back(ch);
+    }
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+int g_host_fps_cap = 60;
+int l_setfpscap(lua_State* L) {
+    g_host_fps_cap = static_cast<int>(luaL_checknumber(L, 1));
+    if (g_host_fps_cap < 0) g_host_fps_cap = 0;
+    return 0;
+}
+int l_getfpscap(lua_State* L) {
+    lua_pushinteger(L, g_host_fps_cap);
+    return 1;
+}
+
+struct MockWS {
+    std::deque<std::string> inbox;
+    bool closed = false;
+};
+std::unordered_map<int, MockWS> g_mock_ws;
+int g_next_mock_ws = 1;
+
+int l_ws_connect(lua_State* L) {
+    const char* url = luaL_checkstring(L, 1);
+    if (!std::strstr(url, "ws://") && !std::strstr(url, "wss://")) {
+        luaL_error(L, "invalid WebSocket URL: %s", url);
+        return 0;
+    }
+    const int id = g_next_mock_ws++;
+    g_mock_ws[id] = MockWS{};
+    lua_pushinteger(L, id);
+    return 1;
+}
+int l_ws_send(lua_State* L) {
+    const int id = luaL_checkinteger(L, 1);
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 2, &len);
+    auto it = g_mock_ws.find(id);
+    if (it != g_mock_ws.end() && !it->second.closed) {
+        it->second.inbox.emplace_back(s, len);
+    }
+    return 0;
+}
+int l_ws_close(lua_State* L) {
+    const int id = luaL_checkinteger(L, 1);
+    auto it = g_mock_ws.find(id);
+    if (it != g_mock_ws.end()) it->second.closed = true;
+    return 0;
+}
+int l_ws_poll(lua_State* L) {
+    const int id = luaL_checkinteger(L, 1);
+    auto it = g_mock_ws.find(id);
+    lua_newtable(L);
+    bool closed = true;
+    if (it != g_mock_ws.end()) {
+        int idx = 1;
+        while (!it->second.inbox.empty()) {
+            const std::string& m = it->second.inbox.front();
+            lua_pushlstring(L, m.data(), m.size());
+            lua_rawseti(L, -2, idx++);
+            it->second.inbox.pop_front();
+        }
+        closed = it->second.closed;
+    }
+    lua_pushboolean(L, closed ? 1 : 0);
+    return 2;
+}
+
+std::unordered_map<std::string, std::pair<std::string, std::string>> g_mock_fflags = {
+    {"TaskSchedulerTargetFps", {"60", "int"}},
+    {"AddClassFullName", {"false", "flag"}},
+};
+
+int l_getfflag(lua_State* L) {
+    const std::string k = luaL_checkstring(L, 1);
+    auto it = g_mock_fflags.find(k);
+    if (it == g_mock_fflags.end()) { lua_pushnil(L); return 1; }
+    lua_pushlstring(L, it->second.first.data(), it->second.first.size());
+    return 1;
+}
+int l_getfflagtype(lua_State* L) {
+    const std::string k = luaL_checkstring(L, 1);
+    auto it = g_mock_fflags.find(k);
+    if (it == g_mock_fflags.end()) { lua_pushnil(L); return 1; }
+    lua_pushlstring(L, it->second.second.data(), it->second.second.size());
+    return 1;
+}
+int l_setfflag(lua_State* L) {
+    const std::string k = luaL_checkstring(L, 1);
+    const std::string v = luaL_checkstring(L, 2);
+    auto it = g_mock_fflags.find(k);
+    if (it == g_mock_fflags.end()) { lua_pushboolean(L, 0); return 1; }
+    it->second.first = v;
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int l_mock_json_decode(lua_State* L) {
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    std::string j(s, len);
+    size_t pos = 0;
+    auto skip_ws = [&]() {
+        while (pos < j.size() && (j[pos] == ' ' || j[pos] == '\t' || j[pos] == '\n' || j[pos] == '\r')) pos++;
+    };
+    auto parse_str = [&](std::string& out) -> bool {
+        skip_ws();
+        if (pos >= j.size() || j[pos] != '"') return false;
+        pos++;
+        out.clear();
+        while (pos < j.size() && j[pos] != '"') {
+            if (j[pos] == '\\' && pos + 1 < j.size()) {
+                pos++;
+                if (j[pos] == 'n') out.push_back('\n');
+                else if (j[pos] == 'r') out.push_back('\r');
+                else if (j[pos] == 't') out.push_back('\t');
+                else out.push_back(j[pos]);
+            } else {
+                out.push_back(j[pos]);
+            }
+            pos++;
+        }
+        if (pos < j.size() && j[pos] == '"') pos++;
+        return true;
+    };
+    std::function<void()> parse_val = [&]() {
+        skip_ws();
+        if (pos >= j.size()) { lua_pushnil(L); return; }
+        if (j[pos] == '"') {
+            std::string out;
+            parse_str(out);
+            lua_pushlstring(L, out.data(), out.size());
+        } else if (j[pos] == '{') {
+            pos++;
+            lua_newtable(L);
+            skip_ws();
+            while (pos < j.size() && j[pos] != '}') {
+                std::string k;
+                if (!parse_str(k)) break;
+                skip_ws();
+                if (pos < j.size() && j[pos] == ':') pos++;
+                parse_val();
+                lua_setfield(L, -2, k.c_str());
+                skip_ws();
+                if (pos < j.size() && j[pos] == ',') pos++;
+                skip_ws();
+            }
+            if (pos < j.size() && j[pos] == '}') pos++;
+        } else if (j.compare(pos, 4, "true") == 0) {
+            pos += 4; lua_pushboolean(L, 1);
+        } else if (j.compare(pos, 5, "false") == 0) {
+            pos += 5; lua_pushboolean(L, 0);
+        } else if (j.compare(pos, 4, "null") == 0) {
+            pos += 4; lua_pushnil(L);
+        } else {
+            size_t start = pos;
+            while (pos < j.size() && (std::isdigit(static_cast<unsigned char>(j[pos])) || j[pos] == '-' || j[pos] == '.')) pos++;
+            lua_pushnumber(L, std::strtod(j.substr(start, pos - start).c_str(), nullptr));
+        }
+    };
+    parse_val();
     return 1;
 }
 
@@ -1678,20 +2144,41 @@ int l_getscriptbytecode(lua_State* L) {
 void install_mock_roblox_env(lua_State* L) {
     static const char kMockRobloxLua[] = R"LUA(
         local instances = {}
+        local hidden_props = {}
+        local scriptable_overrides = {}
+        local default_hidden = {
+            Fire = { size_xml = 5 },
+            Player = { SimulationRadius = 1000 },
+        }
         local next_id = 100
         local function get_raw(obj)
             local id = __mock_instance_id(obj)
             return id and instances[id] or nil
+        end
+        local function is_prop_scriptable(raw, key)
+            local cls = raw.ClassName
+            local ov = scriptable_overrides[cls]
+            if ov and ov[key] ~= nil then return ov[key] end
+            local dh = default_hidden[cls]
+            if dh and dh[key] ~= nil then return false end
+            return true
         end
         local inst_mt
         inst_mt = {
             __metatable = "The metatable is locked",
             __index = function(self, key)
                 local raw = get_raw(self)
+                if not is_prop_scriptable(raw, key) then
+                    error("The current thread cannot read '" .. tostring(key) .. "'", 2)
+                end
+                local id = __mock_instance_id(self)
+                local hp = hidden_props[id]
+                if hp and hp[key] ~= nil then return hp[key] end
                 if raw[key] ~= nil then return raw[key] end
                 if key == "IsA" then
                     return function(_, cls)
                         return cls == "Instance" or raw.ClassName == cls or
+                               (cls == "BasePart" and (raw.ClassName == "Part" or raw.ClassName == "MeshPart")) or
                                (cls == "LuaSourceContainer" and (raw.ClassName == "LocalScript" or raw.ClassName == "ModuleScript" or raw.ClassName == "Script")) or
                                (cls == "GuiObject" and (raw.ClassName == "Frame" or raw.ClassName == "TextLabel" or raw.ClassName == "ImageLabel"))
                     end
@@ -1742,7 +2229,7 @@ void install_mock_roblox_env(lua_State* L) {
                     end
                 elseif key == "JSONDecode" then
                     return function(_, json)
-                        return { ["user-agent"] = "Alterror/1.0 (iOS)" }
+                        return __mock_json_decode(json)
                     end
                 elseif key == "Destroy" then
                     return function() raw.Parent = nil end
@@ -1764,6 +2251,14 @@ void install_mock_roblox_env(lua_State* L) {
             end,
             __newindex = function(self, key, val)
                 local raw = get_raw(self)
+                if not is_prop_scriptable(raw, key) then
+                    error("The current thread cannot write '" .. tostring(key) .. "'", 2)
+                end
+                local id = __mock_instance_id(self)
+                if hidden_props[id] and hidden_props[id][key] ~= nil then
+                    hidden_props[id][key] = val
+                    return
+                end
                 if key == "Parent" then
                     local parent_raw = val and get_raw(val) or nil
                     if parent_raw then
@@ -1822,7 +2317,16 @@ void install_mock_roblox_env(lua_State* L) {
             if cls == "BindableEvent" then props.Event = make_sig()
             elseif cls == "ClickDetector" then props.MouseClick = make_sig()
             elseif cls == "ProximityPrompt" then props.Triggered = make_sig(); props.HoldDuration = 0
-            elseif cls == "Part" then props.Touched = make_sig(); props.TouchEnded = make_sig()
+            elseif cls == "Part" then props.Touched = make_sig(); props.TouchEnded = make_sig(); props.Transparency = 0
+            elseif cls == "RunService" then
+                props.BindToRenderStep = function() end
+                props.UnbindFromRenderStep = function() end
+            end
+            local dh = default_hidden[cls]
+            if dh then
+                local copy = {}
+                for k, v in pairs(dh) do copy[k] = v end
+                hidden_props[id] = copy
             end
             instances[id] = props
             setrawmetatable(u, inst_mt)
@@ -1831,6 +2335,57 @@ void install_mock_roblox_env(lua_State* L) {
                 table.insert(parent_raw._children, u)
             end
             return u
+        end
+
+        function isscriptable(obj, prop)
+            local raw = get_raw(obj)
+            return raw and is_prop_scriptable(raw, prop) or false
+        end
+        function setscriptable(obj, prop, val)
+            local raw = get_raw(obj)
+            if not raw then return false end
+            local prev = is_prop_scriptable(raw, prop)
+            scriptable_overrides[raw.ClassName] = scriptable_overrides[raw.ClassName] or {}
+            scriptable_overrides[raw.ClassName][prop] = (val == true)
+            return prev
+        end
+        function gethiddenproperty(obj, prop)
+            local raw = get_raw(obj)
+            assert(raw, "expected Instance")
+            local id = __mock_instance_id(obj)
+            local hidden = not is_prop_scriptable(raw, prop)
+            local hp = hidden_props[id]
+            if hp and hp[prop] ~= nil then return hp[prop], hidden end
+            return raw[prop], hidden
+        end
+        function sethiddenproperty(obj, prop, val)
+            local raw = get_raw(obj)
+            assert(raw, "expected Instance")
+            local id = __mock_instance_id(obj)
+            local hidden = not is_prop_scriptable(raw, prop)
+            hidden_props[id] = hidden_props[id] or {}
+            hidden_props[id][prop] = val
+            return hidden
+        end
+        function getproperties(obj)
+            local raw = get_raw(obj)
+            local out = {}
+            if not raw then return out end
+            for k, v in pairs(raw) do
+                if k ~= "_children" and is_prop_scriptable(raw, k) then out[k] = v end
+            end
+            return out
+        end
+        function gethiddenproperties(obj)
+            local raw = get_raw(obj)
+            local out = {}
+            if not raw then return out end
+            local id = __mock_instance_id(obj)
+            local hp = hidden_props[id] or {}
+            for k, v in pairs(hp) do
+                if not is_prop_scriptable(raw, k) then out[k] = v end
+            end
+            return out
         end
 
         Instance = { new = make_instance }
@@ -1866,13 +2421,27 @@ void install_mock_roblox_env(lua_State* L) {
         players.LocalPlayer = lp
         local char = make_instance("Model", game); char.Name = "Character"
         lp.Character = char
+        local head = make_instance("Part", char); head.Name = "Head"
         local anim = make_instance("LocalScript", char); anim.Name = "Animate"
         local rs = make_instance("RunService", game)
-        rs.RenderStepped = { Wait = function()
-            task.wait()
-            local cap = getfpscap and getfpscap() or 60
-            return (cap and cap > 0) and (1 / cap) or (1 / 60)
-        end }
+        local render_sig = make_sig()
+        local raw_rs = get_raw(rs)
+        raw_rs.RenderStepped = {
+            Connect = function(_, fn) return render_sig:Connect(fn) end,
+            connect = function(_, fn) return render_sig:Connect(fn) end,
+            Once = function(_, fn) return render_sig:Once(fn) end,
+            Wait = function()
+                task.wait()
+                local cap = __mock_getfpscap()
+                return (cap and cap > 0) and (1 / cap) or (1 / 60)
+            end,
+        }
+        task.spawn(function()
+            while true do
+                render_sig:_fire(1 / 60)
+                task.wait()
+            end
+        end)
     )LUA";
 
     std::string err;
@@ -1987,6 +2556,8 @@ int main(int argc, char** argv) {
     lua_pushcfunction(L, l_noop, "printidentity"); lua_setglobal(L, "printidentity");
     lua_pushcfunction(L, l_mock_new_instance_ud, "__mock_new_instance_ud"); lua_setglobal(L, "__mock_new_instance_ud");
     lua_pushcfunction(L, l_mock_instance_id, "__mock_instance_id"); lua_setglobal(L, "__mock_instance_id");
+    lua_pushcfunction(L, l_mock_json_decode, "__mock_json_decode"); lua_setglobal(L, "__mock_json_decode");
+    lua_pushcfunction(L, l_getfpscap, "__mock_getfpscap"); lua_setglobal(L, "__mock_getfpscap");
     lua_pushcfunction(L, l_getnamecallmethod, "getnamecallmethod"); lua_setglobal(L, "getnamecallmethod");
     lua_pushcfunction(L, l_setrawmetatable, "setrawmetatable"); lua_setglobal(L, "setrawmetatable");
     lua_pushcfunction(L, l_getrawmetatable, "getrawmetatable"); lua_setglobal(L, "getrawmetatable");
@@ -2031,8 +2602,19 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "getthreadidentity", l_getthreadidentity);
     reg_fn(L, -1, "setthreadidentity", l_setthreadidentity);
     reg_fn(L, -1, "isrbxactive", l_isrbxactive);
+    reg_fn(L, -1, "isourthread", l_isourthread);
+    reg_fn(L, -1, "getscriptfromthread", l_getscriptfromthread);
+    reg_fn(L, -1, "gethwid", l_gethwid);
+    reg_fn(L, -1, "setfpscap", l_setfpscap);
+    reg_fn(L, -1, "getfpscap", l_getfpscap);
+    reg_fn(L, -1, "getfflag", l_getfflag);
+    reg_fn(L, -1, "getfflagtype", l_getfflagtype);
+    reg_fn(L, -1, "setfflag", l_setfflag);
 
     reg_fn(L, -1, "loadstring", l_loadstring);
+    reg_fn(L, -1, "__alterror_compile_luau", l_compile_luau_helper);
+    reg_fn(L, -1, "__alterror_load_bytecode", l_load_bytecode_helper);
+    reg_fn(L, -1, "getfunctionhash", l_getfunctionhash);
     reg_fn(L, -1, "iscclosure", l_iscclosure);
     reg_fn(L, -1, "islclosure", l_islclosure);
     reg_fn(L, -1, "isexecutorclosure", l_isexecutorclosure);
@@ -2058,6 +2640,8 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "getinstances", l_getinstances);
     reg_fn(L, -1, "__alterror_debug_setsafeenv", l_debug_setsafeenv);
     reg_fn(L, -1, "__alterror_debug_getsafeenv", l_debug_getsafeenv);
+    reg_fn(L, -1, "__alterror_debug_setname", l_debug_setname);
+    reg_fn(L, -1, "__alterror_debug_setinfo", l_debug_setinfo);
     reg_fn(L, -1, "__alterror_getclosureenv", l_getclosureenv);
 
     reg_fn(L, -1, "__alterror_debug_getupvalue", l_debug_getupvalue);
@@ -2076,9 +2660,18 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "getcustomasset", l_getcustomasset);
     reg_fn(L, -1, "getscriptbytecode", l_getscriptbytecode);
     reg_fn(L, -1, "dumpstring", l_getscriptbytecode);
-    reg_fn(L, -1, "__alterror_httpget", l_noop);
+    reg_fn(L, -1, "__alterror_httpget", l_httpget_mock);
     reg_fn(L, -1, "__alterror_httppost", l_noop);
     reg_fn(L, -1, "request", l_request);
+    reg_fn(L, -1, "__alterror_ws_connect", l_ws_connect);
+    reg_fn(L, -1, "__alterror_ws_send", l_ws_send);
+    reg_fn(L, -1, "__alterror_ws_close", l_ws_close);
+    reg_fn(L, -1, "__alterror_ws_poll", l_ws_poll);
+
+    lua_newtable(L);
+    reg_fn(L, -1, "new", l_regex_new);
+    reg_fn(L, -1, "Escape", l_regex_escape);
+    lua_setfield(L, -2, "Regex");
 
     reg_fn(L, -1, "readfile", l_readfile);
     reg_fn(L, -1, "writefile", l_writefile);

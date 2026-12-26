@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build:
     if: github.actor == github.repository_owner
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 20
 
     steps:

@@ -350,10 +350,7 @@ int c_newcclosure_cont(lua_State* L, int /*status*/) {
 int c_newcclosure_trampoline(lua_State* L) {
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
-    const uint16_t saved_bc = L->baseCcalls;
-    L->baseCcalls++;
     luaD_call(L, L->base, LUA_MULTRET);
-    L->baseCcalls = saved_bc;
     if (L->status == LUA_YIELD || L->status == LUA_BREAK) {
         return -1;
     }
@@ -473,10 +470,7 @@ int hook_c_trampoline(lua_State* L) {
         lua_remove(L, -2);
         if (lua_isfunction(L, -1)) {
             lua_insert(L, 1);
-            const uint16_t saved_bc = L->baseCcalls;
-            L->baseCcalls++;
             luaD_call(L, L->base, LUA_MULTRET);
-            L->baseCcalls = saved_bc;
             if (L->status == LUA_YIELD || L->status == LUA_BREAK) {
                 return -1;
             }

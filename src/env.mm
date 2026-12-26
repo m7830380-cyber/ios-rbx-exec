@@ -1844,23 +1844,25 @@ NSString* resolve_workspace_path(const std::string& rel) {
 
 int l_readfile(lua_State* L) {
     bool found = false;
-    std::string err_msg;
-    @autoreleasepool {
-        const std::string rel = to_std_string(L, 1);
-        NSString* p = resolve_workspace_path(rel);
-        NSData* d = p ? [NSData dataWithContentsOfFile:p] : nil;
-        if (d) {
-            g_api.pushlstring(L, static_cast<const char*>(d.bytes), d.length);
-            found = true;
-        } else {
-            err_msg = "file does not exist: " + rel;
+    {
+        std::string err_msg;
+        @autoreleasepool {
+            const std::string rel = to_std_string(L, 1);
+            NSString* p = resolve_workspace_path(rel);
+            NSData* d = p ? [NSData dataWithContentsOfFile:p] : nil;
+            if (d) {
+                g_api.pushlstring(L, static_cast<const char*>(d.bytes), d.length);
+                found = true;
+            } else {
+                err_msg = "file does not exist: " + rel;
+            }
+        }
+        if (!found && g_api.error) {
+            g_api.pushlstring(L, err_msg.data(), err_msg.size());
         }
     }
     if (found) return 1;
     if (g_api.error) {
-        g_api.pushstring(L, err_msg.c_str());
-        err_msg.clear();
-        err_msg.shrink_to_fit();
         g_api.error(L);
     }
     g_api.pushnil(L);

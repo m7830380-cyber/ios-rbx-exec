@@ -124,7 +124,7 @@ namespace luau {
     inline constexpr uintptr_t lua_callyieldable = 0x18b2710;
     inline constexpr uintptr_t lua_pcallyieldable = 0x18b2770; // requires active CClosure with cont; lua_pcall is LTO-stripped
     inline constexpr uintptr_t lua_getes       = 0x18b2c80;
-    inline constexpr uintptr_t lua_error       = 0x18b2ed0;
+    inline constexpr uintptr_t lua_error       = 0x18af6cc; // calls luaD_throw(L, LUA_ERRRUN)
     inline constexpr uintptr_t lua_next        = 0x18b2ed4;
     inline constexpr uintptr_t lua_concat      = 0x18b315c;
     inline constexpr uintptr_t lua_newudatatag = 0x18b3270;

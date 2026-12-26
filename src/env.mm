@@ -3320,26 +3320,21 @@ int collect_properties_impl(lua_State* L, bool hidden_only) {
 
     const uintptr_t map_addr = reinterpret_cast<uintptr_t>(cd) + rbx::offsets::reflection::cd_member_map;
     const uint32_t count = *reinterpret_cast<const uint32_t*>(map_addr + 0x00);
-    const uint8_t* buckets = *reinterpret_cast<const uint8_t* const*>(map_addr + 0x20);
-    if (!buckets || count == 0 || count > 8192) return 1;
-
-    using FindMemberFn = MemberEntry* (*)(void*, const void* const*);
-    auto find_fn = resolve<FindMemberFn>(g_api.base, rbx::offsets::reflection::find_member);
+    const MemberEntry* entries = *reinterpret_cast<const MemberEntry* const*>(map_addr + 0x20);
+    if (!entries || count == 0 || count > 8192) return 1;
 
     for (uint32_t i = 0; i < count; ++i) {
-        const void* name_ptr = *reinterpret_cast<const void* const*>(buckets + static_cast<size_t>(i) * 16 + 0x08);
-        if (!name_ptr) continue;
-        MemberEntry* entry = find_fn(reinterpret_cast<void*>(map_addr), &name_ptr);
-        if (!entry || entry->kind != 0 || !entry->desc) continue;
+        const MemberEntry& entry = entries[i];
+        if (entry.kind != 0 || !entry.desc) continue;
 
         auto* flags_ptr = reinterpret_cast<uint16_t*>(
-            reinterpret_cast<uintptr_t>(entry->desc) + rbx::offsets::reflection::prop_flags);
+            reinterpret_cast<uintptr_t>(entry.desc) + rbx::offsets::reflection::prop_flags);
         const uint16_t old_flags = *flags_ptr;
         const bool is_hidden = (old_flags & 0x10u) == 0;
         if (hidden_only != is_hidden) continue;
 
         const auto* name_str = *reinterpret_cast<const std::string* const*>(
-            reinterpret_cast<uintptr_t>(entry->desc) + rbx::offsets::reflection::desc_name);
+            reinterpret_cast<uintptr_t>(entry.desc) + rbx::offsets::reflection::desc_name);
         if (!name_str || name_str->empty() || name_str->size() > 128) continue;
 
         if (is_hidden) *flags_ptr = static_cast<uint16_t>(old_flags | 0x10u);

@@ -2727,6 +2727,8 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "lz4compress", l_lz4compress);
     reg_fn(L, -1, "lz4decompress", l_lz4decompress);
     reg_fn(L, -1, "setclipboard", l_noop);
+    reg_fn(L, -1, "setrbxclipboard", l_noop);
+    reg_fn(L, -1, "messagebox", [](lua_State* SL) -> int { lua_pushinteger(SL, 1); return 1; });
     reg_fn(L, -1, "rconsoleprint", l_noop);
     reg_fn(L, -1, "rconsolewarn", l_noop);
     reg_fn(L, -1, "rconsoleerr", l_noop);
@@ -2922,6 +2924,15 @@ int main(int argc, char** argv) {
 
             local objs = getobjects("rbxassetid://12345")
             assert(type(objs) == "table" and #objs == 1 and typeof(objs[1]) == "Instance", "getobjects failed")
+
+            queueonteleport("print(1)")
+            clearteleportqueue()
+            setrbxclipboard("ok")
+            assert(messagebox("hi", "cap", 0) == 1, "messagebox failed")
+            local u = Instance.new("UnionOperation")
+            sethiddenproperty(u, "PhysicsData", "pcd-bytes")
+            assert(getbspval(u, "PhysicsData") == "pcd-bytes", "getbspval failed")
+            assert(getpcd(u) == "pcd-bytes", "getpcd failed")
         )LUA";
         std::string fx_err;
         auto prev_useratom = L->global->cb.useratom;

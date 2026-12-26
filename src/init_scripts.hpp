@@ -196,8 +196,16 @@ if not genv.setfpscap then
         return _fps_cap
     end
 end
-genv.queue_on_teleport = function() end
+local teleport_queue = {}
+genv.queue_on_teleport = function(code)
+    assert(type(code) == "string", "queue_on_teleport expects a string")
+    table.insert(teleport_queue, code)
+end
 genv.queueonteleport = genv.queue_on_teleport
+genv.clearteleportqueue = function()
+    table.clear(teleport_queue)
+end
+genv.clear_teleport_queue = genv.clearteleportqueue
 genv.getcallingscript = function()
     if checkcaller and checkcaller() then
         return nil
@@ -349,6 +357,25 @@ end
 -- Instance helpers
 genv.getobjects = function(id)
     return game:GetObjects(id)
+end
+
+genv.getbspval = function(inst, prop)
+    assert(typeof(inst) == "Instance", "getbspval expects an Instance")
+    assert(type(prop) == "string", "getbspval expects a property name")
+    local ok, val = pcall(gethiddenproperty, inst, prop)
+    if not ok then
+        error("failed to read BinaryString property " .. prop, 2)
+    end
+    return val
+end
+
+genv.getpcd = function(inst)
+    assert(typeof(inst) == "Instance", "getpcd expects an Instance")
+    local ok, val = pcall(gethiddenproperty, inst, "PhysicsData")
+    if ok then return val end
+    local ok2, val2 = pcall(gethiddenproperty, inst, "PhysicalConfigData")
+    if ok2 then return val2 end
+    error("instance has no physical configuration data", 2)
 end
 
 genv.fireproximityprompt = function(pp)

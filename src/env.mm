@@ -12,10 +12,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <os/log.h>
 #include <regex>
@@ -23,6 +25,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 @interface AlterrorWSClient : NSObject <NSURLSessionWebSocketDelegate>
@@ -2671,6 +2674,128 @@ int l_setclipboard(lua_State* L) {
     return 0;
 }
 
+int l_messagebox(lua_State* L) {
+    const std::string text = to_std_string(L, 1);
+    const std::string caption = (g_api.gettop(L) >= 2 && g_api.type(L, 2) != LUA_TNIL)
+                                    ? to_std_string(L, 2)
+                                    : "Alterror";
+    const uint32_t flags = (g_api.gettop(L) >= 3 && g_api.isnumber(L, 3))
+                               ? static_cast<uint32_t>(g_api.tonumberx(L, 3, nullptr))
+                               : 0u;
+    const uint32_t mb_type = flags & 0xFu;
+    const int default_code = (mb_type == 2) ? 3 : ((mb_type == 3 || mb_type == 4) ? 6 : (mb_type == 5 ? 4 : 1));
+
+    if ([NSThread isMainThread]) {
+        g_api.pushinteger(L, default_code);
+        return 1;
+    }
+
+    struct MsgBoxSync {
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool done = false;
+        int code = 1;
+    };
+    auto sync = std::make_shared<MsgBoxSync>();
+    sync->code = default_code;
+
+    @autoreleasepool {
+        NSString* ns_title = [[NSString stringWithUTF8String:caption.c_str()] ?: @"Alterror" copy];
+        NSString* ns_msg = [[NSString stringWithUTF8String:text.c_str()] ?: @"" copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            auto finish = [sync](int code) {
+                {
+                    std::lock_guard<std::mutex> lk(sync->mtx);
+                    sync->code = code;
+                    sync->done = true;
+                }
+                sync->cv.notify_one();
+            };
+
+            UIViewController* root = nil;
+            for (UIScene* scene in [UIApplication sharedApplication].connectedScenes) {
+                if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+                UIWindowScene* ws = (UIWindowScene*)scene;
+                for (UIWindow* w in ws.windows) {
+                    if (w.isKeyWindow && w.rootViewController) {
+                        root = w.rootViewController;
+                        break;
+                    }
+                }
+                if (!root && ws.windows.count > 0) {
+                    root = ws.windows.firstObject.rootViewController;
+                }
+                if (root) break;
+            }
+            while (root.presentedViewController && !root.presentedViewController.isBeingDismissed) {
+                root = root.presentedViewController;
+            }
+            if (!root) {
+                finish(default_code);
+                [ns_title release];
+                [ns_msg release];
+                return;
+            }
+
+            UIAlertController* alert =
+                [UIAlertController alertControllerWithTitle:ns_title
+                                                  message:ns_msg
+                                           preferredStyle:UIAlertControllerStyleAlert];
+            auto add_btn = ^(NSString* title, UIAlertActionStyle style, int code) {
+                [alert addAction:[UIAlertAction actionWithTitle:title
+                                                          style:style
+                                                        handler:^(UIAlertAction*) {
+                                                            finish(code);
+                                                        }]];
+            };
+            switch (mb_type) {
+                case 1:
+                    add_btn(@"OK", UIAlertActionStyleDefault, 1);
+                    add_btn(@"Cancel", UIAlertActionStyleCancel, 2);
+                    break;
+                case 2:
+                    add_btn(@"Abort", UIAlertActionStyleDestructive, 3);
+                    add_btn(@"Retry", UIAlertActionStyleDefault, 4);
+                    add_btn(@"Ignore", UIAlertActionStyleCancel, 5);
+                    break;
+                case 3:
+                    add_btn(@"Yes", UIAlertActionStyleDefault, 6);
+                    add_btn(@"No", UIAlertActionStyleDefault, 7);
+                    add_btn(@"Cancel", UIAlertActionStyleCancel, 2);
+                    break;
+                case 4:
+                    add_btn(@"Yes", UIAlertActionStyleDefault, 6);
+                    add_btn(@"No", UIAlertActionStyleCancel, 7);
+                    break;
+                case 5:
+                    add_btn(@"Retry", UIAlertActionStyleDefault, 4);
+                    add_btn(@"Cancel", UIAlertActionStyleCancel, 2);
+                    break;
+                case 6:
+                    add_btn(@"Cancel", UIAlertActionStyleCancel, 2);
+                    add_btn(@"Try Again", UIAlertActionStyleDefault, 10);
+                    add_btn(@"Continue", UIAlertActionStyleDefault, 11);
+                    break;
+                default:
+                    add_btn(@"OK", UIAlertActionStyleDefault, 1);
+                    break;
+            }
+            [root presentViewController:alert animated:YES completion:nil];
+            [ns_title release];
+            [ns_msg release];
+        });
+    }
+
+    int out_code = default_code;
+    {
+        std::unique_lock<std::mutex> lk(sync->mtx);
+        sync->cv.wait_for(lk, std::chrono::seconds(300), [&] { return sync->done; });
+        out_code = sync->code;
+    }
+    g_api.pushinteger(L, out_code);
+    return 1;
+}
+
 int l_rconsoleprint(lua_State* L) {
     const std::string s = to_std_string(L, 1);
     if (g_api.stdout_printf) g_api.stdout_printf(1, "%s", s.c_str());
@@ -3457,8 +3582,12 @@ const void* get_signal_event_descriptor(lua_State* L, int idx) {
     if (!ud) return nullptr;
     void* ev = *reinterpret_cast<void* const*>(ud);
     if (!ev || (reinterpret_cast<uintptr_t>(ev) & (sizeof(uintptr_t) - 1)) != 0) return nullptr;
-    const void* desc = *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(ev) + 0x18);
-    return is_event_desc(desc) ? desc : nullptr;
+    // LuaSignalData stores EventDescriptor* at +0x00 (and Instance* at +0x18).
+    const void* desc = *reinterpret_cast<const void* const*>(ev);
+    if (is_event_desc(desc)) return desc;
+    const void* fallback = *reinterpret_cast<const void* const*>(
+        reinterpret_cast<uintptr_t>(ev) + 0x18);
+    return is_event_desc(fallback) ? fallback : nullptr;
 }
 
 struct SignalArgInfo {
@@ -3490,8 +3619,15 @@ std::vector<SignalArgInfo> collect_signal_args(const void* desc) {
             arg + rbx::offsets::reflection::arg_obj_type);
 
         std::string tname;
-        if (obj_type) tname = safe_descriptor_name(obj_type);
-        if (tname.empty() && base_type) tname = safe_descriptor_name(base_type);
+        if (obj_type && (reinterpret_cast<uintptr_t>(obj_type) & (sizeof(uintptr_t) - 1)) == 0 &&
+            get_descriptor_rtti_name(obj_type)) {
+            tname = safe_descriptor_name(obj_type);
+        }
+        if (tname.empty() && base_type &&
+            (reinterpret_cast<uintptr_t>(base_type) & (sizeof(uintptr_t) - 1)) == 0 &&
+            get_descriptor_rtti_name(base_type)) {
+            tname = safe_descriptor_name(base_type);
+        }
         if (tname.empty()) tname = "Variant";
 
         std::string aname;
@@ -3544,52 +3680,81 @@ int l_getsignalwhitelist(lua_State* L) {
     g_api.createtable(L, 0, 0);
     if (!g_api.base) return 1;
 
-    struct ClassBucket {
-        const void* key;
-        const void* class_desc;
-    };
-    struct ClassMap {
-        const ClassBucket* buckets;
-        const ClassBucket* buckets_end;
-        const void* empty_key;
-        uint64_t count;
+    const void* root = nullptr;
+    g_api.rawgetfield(L, LUA_GLOBALSINDEX, "game");
+    if (g_api.type(L, -1) == LUA_TUSERDATA) {
+        root = get_instance_class_desc(L, -1);
+    }
+    pop(L, 1);
+
+    if (root && get_descriptor_rtti_name(root)) {
+        for (int depth = 0; depth < 32; ++depth) {
+            const void* parent = *reinterpret_cast<const void* const*>(
+                reinterpret_cast<uintptr_t>(root) + rbx::offsets::reflection::cd_parent);
+            if (!parent || (reinterpret_cast<uintptr_t>(parent) & (sizeof(uintptr_t) - 1)) != 0 ||
+                !get_descriptor_rtti_name(parent)) {
+                break;
+            }
+            root = parent;
+        }
+    } else {
+        const void* fallback_root = reinterpret_cast<const void*>(
+            g_api.base + rbx::offsets::reflection::cd_root);
+        if (get_descriptor_rtti_name(fallback_root)) {
+            root = fallback_root;
+        } else {
+            root = nullptr;
+        }
+    }
+    if (!root) return 1;
+
+    struct EventContainerEntry {
+        const void* name;
+        const void* desc;
     };
 
-    const auto* cmap = reinterpret_cast<const ClassMap*>(
-        g_api.base + rbx::offsets::reflection::class_map);
-    if (!cmap || !cmap->buckets || cmap->buckets_end <= cmap->buckets) return 1;
-
-    const size_t n_buckets = static_cast<size_t>(cmap->buckets_end - cmap->buckets);
-    if (n_buckets > 65536) return 1;
+    std::vector<const void*> queue;
+    std::unordered_set<const void*> visited;
+    std::unordered_set<const void*> seen_events;
+    queue.push_back(root);
+    visited.insert(root);
 
     int out_idx = 1;
-    for (size_t bi = 0; bi < n_buckets; ++bi) {
-        const ClassBucket& b = cmap->buckets[bi];
-        if (!b.key || b.key == cmap->empty_key || !b.class_desc) continue;
-        if ((reinterpret_cast<uintptr_t>(b.class_desc) & (sizeof(uintptr_t) - 1)) != 0) continue;
-        if (!get_descriptor_rtti_name(b.class_desc)) continue;
+    for (size_t qi = 0; qi < queue.size() && visited.size() < 16384; ++qi) {
+        const void* cd = queue[qi];
+        const uintptr_t cd_addr = reinterpret_cast<uintptr_t>(cd);
+        if (!get_descriptor_rtti_name(cd)) continue;
 
-        const std::string parent_name = safe_descriptor_name(b.class_desc);
+        const void* const* sub_begin = *reinterpret_cast<const void* const* const*>(
+            cd_addr + rbx::offsets::reflection::cd_subclasses_begin);
+        const void* const* sub_end = *reinterpret_cast<const void* const* const*>(
+            cd_addr + rbx::offsets::reflection::cd_subclasses_end);
+        if (sub_begin && sub_end > sub_begin &&
+            (reinterpret_cast<uintptr_t>(sub_begin) & (sizeof(uintptr_t) - 1)) == 0 &&
+            static_cast<size_t>(sub_end - sub_begin) <= 8192) {
+            for (const void* const* it = sub_begin; it < sub_end; ++it) {
+                const void* child = *it;
+                if (child && (reinterpret_cast<uintptr_t>(child) & (sizeof(uintptr_t) - 1)) == 0 &&
+                    visited.insert(child).second) {
+                    queue.push_back(child);
+                }
+            }
+        }
+
+        const std::string parent_name = safe_descriptor_name(cd);
         if (parent_name.empty()) continue;
 
-        const uintptr_t map_addr = reinterpret_cast<uintptr_t>(b.class_desc) +
-                                   rbx::offsets::reflection::cd_member_map;
-        const uint32_t count = *reinterpret_cast<const uint32_t*>(map_addr + 0x00);
-        const MemberEntry* entries = *reinterpret_cast<const MemberEntry* const*>(map_addr + 0x20);
-        if (!entries || count == 0 || count > 8192) continue;
-
-        for (uint32_t mi = 0; mi < count; ++mi) {
-            const MemberEntry& entry = entries[mi];
-            if (!entry.desc || entry.kind == 0) continue;
-            if (!is_remote_event_desc(entry.desc)) continue;
-
+        auto emit_if_replicable = [&](const void* desc) {
+            if (!desc || (reinterpret_cast<uintptr_t>(desc) & (sizeof(uintptr_t) - 1)) != 0) return;
+            if (!is_remote_event_desc(desc)) return;
             const void* owner = *reinterpret_cast<const void* const*>(
-                reinterpret_cast<uintptr_t>(entry.desc) + rbx::offsets::reflection::desc_owner);
-            if (owner != b.class_desc) continue;
-            if (!can_remote_event_replicate(entry.desc)) continue;
+                reinterpret_cast<uintptr_t>(desc) + rbx::offsets::reflection::desc_owner);
+            if (owner != cd) return;
+            if (!can_remote_event_replicate(desc)) return;
+            if (!seen_events.insert(desc).second) return;
 
-            const std::string ev_name = safe_descriptor_name(entry.desc);
-            if (ev_name.empty()) continue;
+            const std::string ev_name = safe_descriptor_name(desc);
+            if (ev_name.empty()) return;
 
             g_api.createtable(L, 0, 2);
             push_std_string(L, ev_name);
@@ -3597,6 +3762,31 @@ int l_getsignalwhitelist(lua_State* L) {
             push_std_string(L, parent_name);
             g_api.setfield(L, -2, "Parent");
             g_api.rawseti(L, -2, out_idx++);
+        };
+
+        // Primary: Events MemberDescriptorContainer (populated at static init even before class use)
+        const uintptr_t ev_addr = cd_addr + rbx::offsets::reflection::cd_events;
+        const auto* ev_begin = *reinterpret_cast<const EventContainerEntry* const*>(ev_addr + 0x00);
+        const auto* ev_end = *reinterpret_cast<const EventContainerEntry* const*>(ev_addr + 0x08);
+        if (ev_begin && ev_end > ev_begin &&
+            (reinterpret_cast<uintptr_t>(ev_begin) & (sizeof(uintptr_t) - 1)) == 0 &&
+            static_cast<size_t>(ev_end - ev_begin) <= 4096) {
+            for (const EventContainerEntry* it = ev_begin; it < ev_end; ++it) {
+                emit_if_replicable(it->desc);
+            }
+        }
+
+        // Secondary: unified member map (when built)
+        const uintptr_t map_addr = cd_addr + rbx::offsets::reflection::cd_member_map;
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(map_addr + 0x00);
+        const MemberEntry* entries = *reinterpret_cast<const MemberEntry* const*>(map_addr + 0x20);
+        if (entries && count > 0 && count <= 8192) {
+            for (uint32_t mi = 0; mi < count; ++mi) {
+                const MemberEntry& entry = entries[mi];
+                if (entry.desc && entry.kind != 0) {
+                    emit_if_replicable(entry.desc);
+                }
+            }
         }
     }
     return 1;
@@ -3912,6 +4102,8 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "lz4compress", l_lz4compress);
     register_fn(L_vm, -1, "lz4decompress", l_lz4decompress);
     register_fn(L_vm, -1, "setclipboard", l_setclipboard);
+    register_fn(L_vm, -1, "setrbxclipboard", l_setclipboard);
+    register_fn(L_vm, -1, "messagebox", l_messagebox);
     register_fn(L_vm, -1, "rconsoleprint", l_rconsoleprint);
     register_fn(L_vm, -1, "rconsolewarn", l_rconsolewarn);
     register_fn(L_vm, -1, "rconsoleerr", l_rconsoleerr);

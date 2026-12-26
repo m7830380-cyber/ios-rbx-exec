@@ -29,8 +29,13 @@ namespace task_scheduler {
 namespace reflection {
     inline constexpr uintptr_t rbx_name_lookup  = 0x2b4ea2c; // const RBX::Name* lookup(const char*, size_t)
     inline constexpr uintptr_t find_member      = 0x23c1aec; // MemberEntry* find(void* cd_1e0, const RBX::Name* const*)
-    inline constexpr uintptr_t class_map        = 0x67803c0; // DenseHashMap<RBX::Name*, ClassDescriptor*>
-    inline constexpr size_t    cd_member_map    = 0x1e0;     // ClassDescriptor + 0x1e0
+    inline constexpr uintptr_t class_map           = 0x67803c0; // DenseHashMap<RBX::Name*, Creator*>
+    inline constexpr size_t    cd_events           = 0xb8;      // ClassDescriptor + 0xb8 -> Events MemberDescriptorContainer
+    inline constexpr size_t    cd_parent           = 0x1b8;     // ClassDescriptor* baseClass
+    inline constexpr size_t    cd_subclasses_begin = 0x1c8;     // ClassDescriptor* const* derivedClasses.begin
+    inline constexpr size_t    cd_subclasses_end   = 0x1d0;     // ClassDescriptor* const* derivedClasses.end
+    inline constexpr uintptr_t cd_root             = 0x6589390; // ClassDescriptor::rootClassDescriptor()
+    inline constexpr size_t    cd_member_map       = 0x1e0;     // ClassDescriptor + 0x1e0
     inline constexpr size_t    desc_name        = 0x08;      // Descriptor + 0x8 -> const std::string*
     inline constexpr size_t    desc_owner       = 0x30;      // MemberDescriptor::owner ClassDescriptor*
     inline constexpr size_t    prop_flags       = 0xb2;      // uint16_t flags (bit 4 = 0x10 isScriptable)

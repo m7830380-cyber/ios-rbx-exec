@@ -3532,14 +3532,17 @@ const char* get_descriptor_rtti_name(const void* obj) noexcept {
 
 bool is_remote_event_desc(const void* desc) noexcept {
     const char* rtti = get_descriptor_rtti_name(desc);
-    return rtti && std::strncmp(rtti, "N3RBX10Reflection15RemoteEventDesc", 35) == 0;
+    constexpr size_t kRemoteLen = sizeof("N3RBX10Reflection15RemoteEventDesc") - 1;
+    return rtti && std::strncmp(rtti, "N3RBX10Reflection15RemoteEventDesc", kRemoteLen) == 0;
 }
 
 bool is_event_desc(const void* desc) noexcept {
     const char* rtti = get_descriptor_rtti_name(desc);
     if (!rtti) return false;
-    return std::strncmp(rtti, "N3RBX10Reflection15RemoteEventDesc", 35) == 0 ||
-           std::strncmp(rtti, "N3RBX10Reflection9EventDesc", 27) == 0 ||
+    constexpr size_t kRemoteLen = sizeof("N3RBX10Reflection15RemoteEventDesc") - 1;
+    constexpr size_t kEventLen = sizeof("N3RBX10Reflection9EventDesc") - 1;
+    return std::strncmp(rtti, "N3RBX10Reflection15RemoteEventDesc", kRemoteLen) == 0 ||
+           std::strncmp(rtti, "N3RBX10Reflection9EventDesc", kEventLen) == 0 ||
            std::strcmp(rtti, "N3RBX10Reflection15EventDescriptorE") == 0;
 }
 
@@ -3563,13 +3566,17 @@ std::string safe_descriptor_name(const void* desc) {
     return *name_str;
 }
 
-bool is_rbx_script_signal(lua_State* L, int idx) {
+bool is_userdata_type(lua_State* L, int idx, const char* expected) {
     if (g_api.type(L, idx) != LUA_TUSERDATA) return false;
     if (!g_api.getmetatable(L, idx)) return false;
     g_api.rawgetfield(L, -1, "__type");
     const std::string type_name = to_std_string(L, -1);
     pop(L, 2);
-    return type_name == "RBXScriptSignal";
+    return type_name == expected;
+}
+
+bool is_rbx_script_signal(lua_State* L, int idx) {
+    return is_userdata_type(L, idx, "RBXScriptSignal");
 }
 
 const void* get_signal_event_descriptor(lua_State* L, int idx) {
@@ -3785,6 +3792,58 @@ int l_getsignalwhitelist(lua_State* L) {
             }
         }
     }
+    return 1;
+}
+
+// Checks Primitive physics network ownership against LocalPlayer's peerId (fallback ReceiveAge < 0).
+int l_isnetworkowner_raw(lua_State* L) {
+    if (!g_api.base || !is_userdata_type(L, 1, "Instance")) {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
+    void* ud = g_api.touserdata(L, 1);
+    void* part = ud ? *reinterpret_cast<void* const*>(ud) : nullptr;
+    if (!part || (reinterpret_cast<uintptr_t>(part) & (sizeof(uintptr_t) - 1)) != 0) {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
+    void* prim = *reinterpret_cast<void* const*>(
+        reinterpret_cast<uintptr_t>(part) + rbx::offsets::network::part_primitive);
+    if (!prim || (reinterpret_cast<uintptr_t>(prim) & (sizeof(uintptr_t) - 1)) != 0) {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
+
+    uint32_t local_peer = 0;
+    if (is_userdata_type(L, 2, "Instance")) {
+        void* lp_ud = g_api.touserdata(L, 2);
+        void* lp = lp_ud ? *reinterpret_cast<void* const*>(lp_ud) : nullptr;
+        if (lp && (reinterpret_cast<uintptr_t>(lp) & (sizeof(uintptr_t) - 1)) == 0) {
+            local_peer = *reinterpret_cast<const uint32_t*>(
+                reinterpret_cast<uintptr_t>(lp) + rbx::offsets::network::player_peer_id);
+        }
+    }
+
+    using GetRootPrimFn = void* (*)(void*);
+    void* root_prim = resolve<GetRootPrimFn>(
+        g_api.base, rbx::offsets::network::get_root_primitive)(prim);
+    if (root_prim && (reinterpret_cast<uintptr_t>(root_prim) & (sizeof(uintptr_t) - 1)) == 0) {
+        const bool use_alt = (*reinterpret_cast<const uint8_t*>(
+            g_api.base + rbx::offsets::network::owner_offset_fflag) & 1) != 0;
+        const size_t peer_off = use_alt ? rbx::offsets::network::owner_peer_alt
+                                        : rbx::offsets::network::owner_peer_default;
+        const uint32_t owner_peer = *reinterpret_cast<const uint32_t*>(
+            reinterpret_cast<uintptr_t>(root_prim) + peer_off);
+        if (local_peer != 0 && owner_peer != 0) {
+            g_api.pushboolean(L, owner_peer == local_peer ? 1 : 0);
+            return 1;
+        }
+    }
+
+    using GetReceiveAgeFn = float (*)(void*);
+    const float age = resolve<GetReceiveAgeFn>(
+        g_api.base, rbx::offsets::network::get_receive_age)(prim);
+    g_api.pushboolean(L, age < 0.0f ? 1 : 0);
     return 1;
 }
 
@@ -4048,6 +4107,7 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "getsignalarguments", l_getsignalarguments);
     register_fn(L_vm, -1, "getsignalargumentsinfo", l_getsignalargumentsinfo);
     register_fn(L_vm, -1, "getsignalwhitelist", l_getsignalwhitelist);
+    register_fn(L_vm, -1, "__alterror_isnetworkowner_raw", l_isnetworkowner_raw);
     register_fn(L_vm, -1, "__alterror_debug_setsafeenv", l_debug_setsafeenv);
     register_fn(L_vm, -1, "__alterror_debug_getsafeenv", l_debug_getsafeenv);
     register_fn(L_vm, -1, "__alterror_debug_setname", l_debug_setname);

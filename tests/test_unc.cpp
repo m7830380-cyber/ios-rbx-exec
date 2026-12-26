@@ -2222,6 +2222,16 @@ void install_mock_roblox_env(lua_State* L) {
                     end
                 elseif key == "GetFullName" then
                     return function() return raw.Name end
+                elseif key == "IsDescendantOf" then
+                    return function(_, ancestor)
+                        local cur = raw.Parent
+                        while cur do
+                            if cur == ancestor then return true end
+                            local cr = get_raw(cur)
+                            cur = cr and cr.Parent or nil
+                        end
+                        return false
+                    end
                 elseif key == "Fire" and raw.ClassName == "BindableEvent" then
                     return function(_, ...) raw.Event:_fire(...) end
                 elseif key == "InputHoldBegin" and raw.ClassName == "ProximityPrompt" then
@@ -2729,6 +2739,10 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "setclipboard", l_noop);
     reg_fn(L, -1, "setrbxclipboard", l_noop);
     reg_fn(L, -1, "messagebox", [](lua_State* SL) -> int { lua_pushinteger(SL, 1); return 1; });
+    reg_fn(L, -1, "__alterror_isnetworkowner_raw", [](lua_State* SL) -> int {
+        lua_pushboolean(SL, (lua_type(SL, 1) == LUA_TUSERDATA && lua_userdatatag(SL, 1) == 1) ? 1 : 0);
+        return 1;
+    });
     reg_fn(L, -1, "rconsoleprint", l_noop);
     reg_fn(L, -1, "rconsolewarn", l_noop);
     reg_fn(L, -1, "rconsoleerr", l_noop);
@@ -2933,6 +2947,36 @@ int main(int argc, char** argv) {
             sethiddenproperty(u, "PhysicsData", "pcd-bytes")
             assert(getbspval(u, "PhysicsData") == "pcd-bytes", "getbspval failed")
             assert(getpcd(u) == "pcd-bytes", "getpcd failed")
+
+            local function stack_probe_inner()
+                return debug.getcallstack()
+            end
+            local s_vis = stack_probe_inner()
+            local saw_inner = false
+            for _, frame in ipairs(s_vis) do
+                if frame.func == stack_probe_inner then saw_inner = true end
+            end
+            assert(saw_inner, "stack_probe_inner expected before setstackhidden")
+            setstackhidden(stack_probe_inner, true)
+            local s_hid = stack_probe_inner()
+            for _, frame in ipairs(s_hid) do
+                assert(frame.func ~= stack_probe_inner, "hidden func leaked in debug.getcallstack")
+            end
+            setstackhidden(stack_probe_inner, false)
+            local s_restored = stack_probe_inner()
+            local saw_restored = false
+            for _, frame in ipairs(s_restored) do
+                if frame.func == stack_probe_inner then saw_restored = true end
+            end
+            assert(saw_restored, "unhidden func missing from debug.getcallstack")
+
+            local part = Instance.new("Part")
+            assert(isnetworkowner(part) == false, "unparented Part should not be network-owned")
+            part.Parent = workspace
+            part.Anchored = false
+            assert(isnetworkowner(part) == true, "unanchored Workspace Part failed isnetworkowner")
+            part.Anchored = true
+            assert(isnetworkowner(part) == false, "anchored Part should not be network-owned")
         )LUA";
         std::string fx_err;
         auto prev_useratom = L->global->cb.useratom;

@@ -744,6 +744,46 @@ if type(debug) == "table" then
     if type(__alterror_debug_setinfo) == "function" then
         dbg.setinfo = __alterror_debug_setinfo
     end
+    local hidden_stack_funcs = setmetatable({}, { __mode = "k" })
+    local function resolve_visible_level(visible_idx, thread)
+        local is_thread = type(thread) == "thread"
+        local cur = is_thread and 0 or 2
+        local seen = 0
+        for _ = 1, 256 do
+            local ok, f
+            if is_thread then
+                ok, f = pcall(debug.info, thread, cur, "f")
+            else
+                ok, f = pcall(debug.info, cur, "f")
+            end
+            if not ok or type(f) ~= "function" then
+                return nil
+            end
+            if not hidden_stack_funcs[f] then
+                if seen == visible_idx then
+                    return cur
+                end
+                seen = seen + 1
+            end
+            cur = cur + 1
+        end
+        return nil
+    end
+
+    genv.setstackhidden = function(target, hidden)
+        if hidden == nil then hidden = true end
+        assert(type(hidden) == "boolean", "Expected boolean for hidden flag")
+        if type(target) == "number" then
+            assert(target >= 0 and target % 1 == 0, "Invalid stack level")
+            local ok, f = pcall(debug.info, target + 1, "f")
+            assert(ok and type(f) == "function", "Invalid stack level")
+            target = f
+        elseif type(target) ~= "function" then
+            error("Expected function or stack level as argument #1", 2)
+        end
+        hidden_stack_funcs[target] = hidden and true or nil
+    end
+
     dbg.getcallstack = function(thread)
         local stack = {}
         local is_thread = type(thread) == "thread"
@@ -758,24 +798,33 @@ if type(debug) == "table" then
             if not ok or type(f) ~= "function" then
                 break
             end
-            table.insert(stack, {
-                func = f,
-                line = l,
-                name = n or "",
-                source = s or "",
-            })
+            if not hidden_stack_funcs[f] then
+                table.insert(stack, {
+                    func = f,
+                    line = l,
+                    name = n or "",
+                    source = s or "",
+                })
+            end
         end
         return stack
     end
     dbg.isvalidlevel = function(level)
         if type(level) ~= "number" or level < 0 then return false end
+        if next(hidden_stack_funcs) ~= nil then
+            return resolve_visible_level(level, nil) ~= nil
+        end
         local ok, f = pcall(debug.info, level + 1, "f")
         return ok and f ~= nil
     end
     dbg.getinfo = function(fn)
         local target = fn
         if type(target) == "number" then
-            target = target + 1
+            if next(hidden_stack_funcs) ~= nil then
+                target = resolve_visible_level(target, nil) or (target + 1)
+            else
+                target = target + 1
+            end
         end
         local s, l, n, f, a, v = debug.info(target, "slnfa")
         local nups = 0
@@ -985,6 +1034,22 @@ do
             return sig
         end,
     }
+end
+
+-- Physics network ownership check
+if type(__alterror_isnetworkowner_raw) == "function" then
+    genv.isnetworkowner = function(part)
+        assert(typeof(part) == "Instance" and part:IsA("BasePart"), "Expected BasePart as argument #1")
+        if part:IsA("Terrain") or part.Anchored then
+            return false
+        end
+        local ws = game:GetService("Workspace")
+        if not part:IsDescendantOf(ws) then
+            return false
+        end
+        local ok_lp, lp = pcall(function() return game:GetService("Players").LocalPlayer end)
+        return __alterror_isnetworkowner_raw(part, ok_lp and lp or nil)
+    end
 end
 
 -- oth (Off-Thread Hook) library

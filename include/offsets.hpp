@@ -191,6 +191,16 @@ namespace instance {
     inline constexpr size_t    roblox_locked   = 0x95;
 }
 
+namespace network {
+    inline constexpr size_t    part_primitive     = 0x168;     // PartInstance + 0x168 -> Primitive*
+    inline constexpr uintptr_t get_root_primitive = 0x57e2dc;  // void* get_root_primitive(void* prim)
+    inline constexpr uintptr_t get_receive_age    = 0x57e5ac;  // float get_receive_age(void* prim)
+    inline constexpr uintptr_t owner_offset_fflag = 0x651b0f0; // bit 0 selects 0x1dc vs 0x258
+    inline constexpr size_t    owner_peer_alt     = 0x1dc;     // uint32_t owner peerId (fflag=1)
+    inline constexpr size_t    owner_peer_default = 0x258;     // uint32_t owner peerId (fflag=0)
+    inline constexpr size_t    player_peer_id     = 0x788;     // Player + 0x788 -> uint32_t peerId
+}
+
 inline uintptr_t deobfuscate_lua_state(uintptr_t global_state) noexcept {
     const uintptr_t ptr_addr = global_state + script_context::gs_lua_state;
     const uint32_t lo = *reinterpret_cast<const uint32_t*>(ptr_addr) - static_cast<uint32_t>(ptr_addr);

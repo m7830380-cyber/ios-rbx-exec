@@ -1665,7 +1665,13 @@ void install_mock_roblox_env(lua_State* L) {
                 elseif key == "Destroy" then
                     return function() raw.Parent = nil end
                 elseif key == "PreloadAsync" and raw.ClassName == "ContentProvider" then
-                    return function() end
+                    return function(_, list, cb)
+                        if type(cb) == "function" and type(list) == "table" then
+                            for _, item in ipairs(list) do
+                                cb(tostring(item), Enum.AssetFetchStatus.Success)
+                            end
+                        end
+                    end
                 elseif key == "Clone" then
                     return function() return Instance.new(raw.ClassName) end
                 end
@@ -1811,16 +1817,23 @@ int l_mock_instance_id(lua_State* L) {
     return 1;
 }
 
+void write_str(int fd, const char* s) {
+    if (s) (void)write(fd, s, std::strlen(s));
+}
+
 void crash_signal_handler(int sig) {
-    std::fprintf(stderr, "\n[CRASH SIGNAL] sig=%d\n", sig);
+    write_str(STDOUT_FILENO, "\n[CRASH SIGNAL] sig=");
+    char buf[16];
+    int n = snprintf(buf, sizeof(buf), "%d\n", sig);
+    if (n > 0) (void)write(STDOUT_FILENO, buf, static_cast<size_t>(n));
     void* bt[64];
-    const int n = backtrace(bt, 64);
-    backtrace_symbols_fd(bt, n, STDERR_FILENO);
+    const int frames = backtrace(bt, 64);
+    backtrace_symbols_fd(bt, frames, STDOUT_FILENO);
     _exit(128 + sig);
 }
 
 int unc_luau_assert_handler(const char* expr, const char* file, int line, const char* func) {
-    std::cerr << "[LUAU_ASSERT] " << expr << " at " << file << ":" << line
+    std::cout << "[LUAU_ASSERT] " << expr << " at " << file << ":" << line
               << " (" << (func ? func : "?") << ")\n" << std::flush;
     return 1;
 }
@@ -1829,11 +1842,20 @@ int unc_luau_assert_handler(const char* expr, const char* file, int line, const 
 
 int main(int argc, char** argv) {
     std::cout << std::unitbuf;
-    std::signal(SIGSEGV, crash_signal_handler);
-    std::signal(SIGABRT, crash_signal_handler);
-    std::signal(SIGTRAP, crash_signal_handler);
-    std::signal(SIGBUS, crash_signal_handler);
-    std::signal(SIGILL, crash_signal_handler);
+    static char alt_stack[SIGSTKSZ + 65536];
+    stack_t ss{};
+    ss.ss_sp = alt_stack;
+    ss.ss_size = sizeof(alt_stack);
+    sigaltstack(&ss, nullptr);
+    struct sigaction sa{};
+    sa.sa_handler = crash_signal_handler;
+    sa.sa_flags = SA_ONSTACK | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGTRAP, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+    sigaction(SIGILL, &sa, nullptr);
     Luau::assertHandler() = unc_luau_assert_handler;
 
     g_workspace_root = fs::temp_directory_path() / "alterror_unc_test_ws";

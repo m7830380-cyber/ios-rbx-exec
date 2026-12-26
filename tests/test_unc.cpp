@@ -2167,7 +2167,7 @@ int l_getscriptbytecode(lua_State* L) {
 }
 
 uint32_t build_decomp_proto_host(const Proto* p,
-                                 DecompModule& mod,
+                                 alterror::DecompModule& mod,
                                  std::unordered_map<const Proto*, uint32_t>& memo) {
     if (!p) return UINT32_MAX;
     auto it = memo.find(p);
@@ -2176,7 +2176,7 @@ uint32_t build_decomp_proto_host(const Proto* p,
     mod.protos.emplace_back();
     memo[p] = idx;
 
-    DecompProto dp;
+    alterror::DecompProto dp;
     dp.maxstacksize = p->maxstacksize;
     dp.numparams = p->numparams;
     dp.numupvalues = p->nups;
@@ -2199,28 +2199,28 @@ uint32_t build_decomp_proto_host(const Proto* p,
         dp.k.resize(static_cast<size_t>(p->sizek));
         for (int i = 0; i < p->sizek; ++i) {
             const TValue& tv = p->k[i];
-            DecompConstant& dc = dp.k[i];
+            alterror::DecompConstant& dc = dp.k[i];
             if (ttisboolean(&tv)) {
-                dc.kind = DecompConstant::Kind::Boolean;
+                dc.kind = alterror::DecompConstant::Kind::Boolean;
                 dc.bool_val = bvalue(&tv) != 0;
             } else if (ttisnumber(&tv)) {
-                dc.kind = DecompConstant::Kind::Number;
+                dc.kind = alterror::DecompConstant::Kind::Number;
                 dc.num_val = nvalue(&tv);
             } else if (ttisvector(&tv)) {
-                dc.kind = DecompConstant::Kind::Vector;
+                dc.kind = alterror::DecompConstant::Kind::Vector;
                 const float* v = vvalue(&tv);
                 dc.vec_val[0] = v[0];
                 dc.vec_val[1] = v[1];
                 dc.vec_val[2] = v[2];
             } else if (ttisstring(&tv)) {
-                dc.kind = DecompConstant::Kind::String;
+                dc.kind = alterror::DecompConstant::Kind::String;
                 dc.str_val.assign(svalue(&tv), tsvalue(&tv)->len);
             } else if (ttistable(&tv)) {
-                dc.kind = DecompConstant::Kind::Table;
+                dc.kind = alterror::DecompConstant::Kind::Table;
             } else if (ttisfunction(&tv)) {
                 const Closure* cl = clvalue(&tv);
                 if (cl && !cl->isC) {
-                    dc.kind = DecompConstant::Kind::Closure;
+                    dc.kind = alterror::DecompConstant::Kind::Closure;
                     dc.closure_proto_idx = build_decomp_proto_host(cl->l.p, mod, memo);
                 }
             }
@@ -2242,11 +2242,11 @@ int l_decompile_host(lua_State* L) {
         }
         const TValue* tv = luaA_toobject(L, 1);
         const Closure* cl = clvalue(tv);
-        DecompModule mod;
+        alterror::DecompModule mod;
         mod.version = LBC_VERSION_TARGET;
         std::unordered_map<const Proto*, uint32_t> memo;
         mod.main_proto = build_decomp_proto_host(cl->l.p, mod, memo);
-        const std::string src = decompile_module(mod);
+        const std::string src = alterror::decompile_module(mod);
         lua_pushlstring(L, src.data(), src.size());
         return 1;
     }
@@ -2260,7 +2260,7 @@ int l_decompile_host(lua_State* L) {
             const char* ptr = lua_tolstring(L, -1, &len);
             std::string bc(ptr, len);
             if (!bc.empty() && static_cast<uint8_t>(bc[0]) >= 3 && static_cast<uint8_t>(bc[0]) <= 14) {
-                const std::string src = decompile_luau_bytecode(bc, true);
+                const std::string src = alterror::decompile_luau_bytecode(bc, true);
                 lua_pushlstring(L, src.data(), src.size());
                 return 1;
             }

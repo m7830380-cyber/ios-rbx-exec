@@ -179,6 +179,7 @@ constexpr int LUA_REGISTRYINDEX = -10000;
 constexpr int LUA_GLOBALSINDEX  = -10002;
 constexpr int LUA_MULTRET       = -1;
 
+constexpr int LUA_TNONE          = -1;
 constexpr int LUA_TNIL           = 0;
 constexpr int LUA_TBOOLEAN       = 1;
 constexpr int LUA_TLIGHTUSERDATA = 2;

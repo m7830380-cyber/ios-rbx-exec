@@ -513,6 +513,10 @@ inline bool tstr_view_namecall(lua_State* L, const char*& out_str, uint32_t& out
     return true;
 }
 
+int c_yield_noop(lua_State*) {
+    return 0;
+}
+
 int c_yield_cont(lua_State* L, int /*status*/) {
     return g_api.gettop(L);
 }
@@ -5661,7 +5665,7 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegGenv);
 
     // Anchor reusable yield-continuation C closure and fast C hook tables in registry
-    g_api.pushcclosurek(L_vm, c_yield_cont, "__alterror_yield_cont", 0, c_yield_cont);
+    g_api.pushcclosurek(L_vm, c_yield_noop, "__alterror_yield_cont", 0, c_yield_cont);
     g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegYieldCont);
 
     g_api.createtable(L_vm, 0, 8);

@@ -737,6 +737,10 @@ int test_udata_direct_namecall(lua_State* L, void* /*data*/, int /*atom*/, uint1
     return 1;
 }
 
+int test_udata_yield_noop(lua_State*) {
+    return 0;
+}
+
 int test_udata_yield_cont(lua_State* L, int /*status*/) {
     return lua_gettop(L);
 }
@@ -3198,7 +3202,7 @@ int main(int argc, char** argv) {
         lua_setmetatable(exec_L, -2);
         lua_setglobal(exec_L, "__ud_direct_probe");
 
-        lua_pushcclosurek(exec_L, test_udata_yield_cont, "__test_yield_cont_cl", 0, test_udata_yield_cont);
+        lua_pushcclosurek(exec_L, test_udata_yield_noop, "__test_yield_cont_cl", 0, test_udata_yield_cont);
         lua_rawsetfield(exec_L, LUA_REGISTRYINDEX, "__test_yield_cont_cl");
 
         lua_newtable(exec_L);

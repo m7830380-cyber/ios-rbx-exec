@@ -19,6 +19,7 @@
 @property(nonatomic, strong) UITextView* editorView;
 @property(nonatomic, strong) UIButton* execBtn;
 @property(nonatomic, strong) NSTimer* syncTimer;
+@property(nonatomic, assign) int lastAttachedState;
 @end
 
 @implementation AlterrorOverlayController
@@ -32,6 +33,13 @@
     return instance;
 }
 
+- (instancetype)init {
+    if ((self = [super init])) {
+        _lastAttachedState = -1;
+    }
+    return self;
+}
+
 - (void)start {
     dispatch_async(dispatch_get_main_queue(), ^{
         [self ensureAttached];
@@ -41,6 +49,7 @@
                                                             selector:@selector(onTick)
                                                             userInfo:nil
                                                              repeats:YES];
+            self.syncTimer.tolerance = 0.25;
         }
     });
 }
@@ -86,6 +95,7 @@
         btn.layer.shadowOpacity = 0.45;
         btn.layer.shadowRadius = 6.0;
         btn.layer.shadowOffset = CGSizeMake(0, 2);
+        btn.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:btn.bounds cornerRadius:14.0].CGPath;
         btn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
 
         [btn addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
@@ -109,6 +119,7 @@
         panel.layer.shadowOpacity = 0.55;
         panel.layer.shadowRadius = 14.0;
         panel.layer.shadowOffset = CGSizeMake(0, 6);
+        panel.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:panel.bounds cornerRadius:14.0].CGPath;
         panel.hidden = YES;
         panel.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
                                  UIViewAutoresizingFlexibleRightMargin |
@@ -253,23 +264,32 @@
         [win addSubview:self.panelView];
         [win addSubview:self.toggleBtn];
         self.hostWindow = win;
-    } else if (!self.panelView.hidden) {
-        [win bringSubviewToFront:self.panelView];
-        [win bringSubviewToFront:self.toggleBtn];
     } else {
-        [win bringSubviewToFront:self.toggleBtn];
+        NSArray<UIView*>* subs = win.subviews;
+        const NSUInteger cnt = subs.count;
+        if (!self.panelView.hidden) {
+            if (cnt < 2 || subs[cnt - 1] != self.toggleBtn || subs[cnt - 2] != self.panelView) {
+                [win bringSubviewToFront:self.panelView];
+                [win bringSubviewToFront:self.toggleBtn];
+            }
+        } else if (cnt == 0 || subs[cnt - 1] != self.toggleBtn) {
+            [win bringSubviewToFront:self.toggleBtn];
+        }
     }
 }
 
 - (void)onTick {
     [self ensureAttached];
-    const bool attached = alterror::is_attached();
-    if (attached) {
-        self.statusDot.backgroundColor = [UIColor colorWithRed:0.19 green:0.82 blue:0.35 alpha:1.0];
-        self.statusLabel.text = @"Attached (Lv.8)";
-    } else {
-        self.statusDot.backgroundColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.04 alpha:1.0];
-        self.statusLabel.text = @"Waiting for Game VM";
+    const int attached = alterror::is_attached() ? 1 : 0;
+    if (attached != self.lastAttachedState) {
+        self.lastAttachedState = attached;
+        if (attached) {
+            self.statusDot.backgroundColor = [UIColor colorWithRed:0.19 green:0.82 blue:0.35 alpha:1.0];
+            self.statusLabel.text = @"Attached (Lv.8)";
+        } else {
+            self.statusDot.backgroundColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.04 alpha:1.0];
+            self.statusLabel.text = @"Waiting for Game VM";
+        }
     }
 }
 
@@ -281,6 +301,8 @@
         CGFloat w = MIN(b.size.width - 28.0, 460.0);
         CGFloat h = MIN(b.size.height - 90.0, 310.0);
         self.panelView.frame = CGRectMake((b.size.width - w) * 0.5, (b.size.height - h) * 0.5, w, h);
+        self.panelView.layer.shadowPath =
+            [UIBezierPath bezierPathWithRoundedRect:self.panelView.bounds cornerRadius:14.0].CGPath;
         [self.hostWindow bringSubviewToFront:self.panelView];
         [self.hostWindow bringSubviewToFront:self.toggleBtn];
     } else {

@@ -73,6 +73,8 @@ std::atomic<long>      g_last_owners{-999};
 std::atomic<uintptr_t> g_last_l0{0};
 std::atomic<uintptr_t> g_last_l1{0};
 std::atomic<uint64_t>  g_queued_count{0};
+std::atomic<bool>      g_has_queued_scripts{false};
+std::atomic<void*>     g_installed_lvm{nullptr};
 std::atomic<uint64_t>  g_executed_count{0};
 std::atomic<int>       g_last_defer_rc{-999};
 std::atomic<size_t>    g_last_len{0};
@@ -233,17 +235,33 @@ void* resolve_script_context(uintptr_t /*base*/, void* job) noexcept {
     const auto job_addr = reinterpret_cast<uintptr_t>(job);
     void* sc = *reinterpret_cast<void* const*>(job_addr + rbx::offsets::whsj::datamodel_sp);
     void* ctrl = *reinterpret_cast<void* const*>(job_addr + rbx::offsets::whsj::datamodel_sp + 8);
-    g_last_sc.store(reinterpret_cast<uintptr_t>(sc), std::memory_order_relaxed);
-    g_last_ctrl.store(reinterpret_cast<uintptr_t>(ctrl), std::memory_order_relaxed);
-    if (!sc || !ctrl) return nullptr;
+    if (!sc || !ctrl) {
+        g_last_sc.store(reinterpret_cast<uintptr_t>(sc), std::memory_order_relaxed);
+        g_last_ctrl.store(reinterpret_cast<uintptr_t>(ctrl), std::memory_order_relaxed);
+        return nullptr;
+    }
 
     // libc++ __shared_weak_count::__shared_owners_ at +0x8 is >= 0 while at least one shared_ptr owns it.
     const long owners = __atomic_load_n(
         reinterpret_cast<const long*>(reinterpret_cast<uintptr_t>(ctrl) + 8),
         __ATOMIC_ACQUIRE);
-    g_last_owners.store(owners, std::memory_order_relaxed);
-    if (owners < 0) return nullptr;
+    if (owners < 0) {
+        g_last_owners.store(owners, std::memory_order_relaxed);
+        return nullptr;
+    }
 
+    void* active = g_active_sc.load(std::memory_order_relaxed);
+    if (!active || sc == active) {
+        if (g_last_sc.load(std::memory_order_relaxed) != reinterpret_cast<uintptr_t>(sc)) {
+            g_last_sc.store(reinterpret_cast<uintptr_t>(sc), std::memory_order_relaxed);
+        }
+        if (g_last_ctrl.load(std::memory_order_relaxed) != reinterpret_cast<uintptr_t>(ctrl)) {
+            g_last_ctrl.store(reinterpret_cast<uintptr_t>(ctrl), std::memory_order_relaxed);
+        }
+        if (g_last_owners.load(std::memory_order_relaxed) != owners) {
+            g_last_owners.store(owners, std::memory_order_relaxed);
+        }
+    }
     return sc;
 }
 
@@ -252,14 +270,21 @@ int hooked_whsj_step(void* job, void* stats) {
 
     const uintptr_t base = g_base.load(std::memory_order_acquire);
     void* sc = base ? resolve_script_context(base, job) : nullptr;
+    void* active = g_active_sc.load(std::memory_order_acquire);
     lua_State* L_vm = nullptr;
     if (sc) {
         const uintptr_t gs0 = reinterpret_cast<uintptr_t>(sc) + rbx::offsets::script_context::gs_base;
         const uintptr_t l_addr = rbx::offsets::deobfuscate_lua_state(gs0);
-        const uintptr_t l1_addr = rbx::offsets::deobfuscate_lua_state(
-            gs0 + rbx::offsets::script_context::gs_stride);
-        g_last_l0.store(l_addr, std::memory_order_relaxed);
-        g_last_l1.store(l1_addr, std::memory_order_relaxed);
+        if (!active || active == sc) {
+            const uintptr_t l1_addr = rbx::offsets::deobfuscate_lua_state(
+                gs0 + rbx::offsets::script_context::gs_stride);
+            if (g_last_l0.load(std::memory_order_relaxed) != l_addr) {
+                g_last_l0.store(l_addr, std::memory_order_relaxed);
+            }
+            if (g_last_l1.load(std::memory_order_relaxed) != l1_addr) {
+                g_last_l1.store(l1_addr, std::memory_order_relaxed);
+            }
+        }
         if (l_addr >= 0x100000000ULL && l_addr < 0x10000000000ULL && (l_addr & 0x7ULL) == 0) {
             L_vm = reinterpret_cast<lua_State*>(l_addr);
         }
@@ -269,7 +294,9 @@ int hooked_whsj_step(void* job, void* stats) {
         return g_orig_whsj_step ? g_orig_whsj_step(job, stats) : 1;
     }
 
-    g_attached.store(true, std::memory_order_release);
+    if (!g_attached.load(std::memory_order_relaxed)) {
+        g_attached.store(true, std::memory_order_release);
+    }
 
     bool is_new_sc = false;
     {
@@ -282,14 +309,17 @@ int hooked_whsj_step(void* job, void* stats) {
                 "warn('[Alterror] HTTP server listening on http://127.0.0.1:6969')\n",
                 "@alterror_init"
             });
+            g_has_queued_scripts.store(true, std::memory_order_release);
         }
     }
     if (is_new_sc) {
         g_active_sc.store(sc, std::memory_order_release);
+        g_last_sc.store(reinterpret_cast<uintptr_t>(sc), std::memory_order_relaxed);
         rbx_log(1, "[Alterror] Hooked active ScriptContext Game VM");
         load_autoexec_scripts();
         const int rc = g_orig_whsj_step ? g_orig_whsj_step(job, stats) : 1;
         install_executor_env(base, L_vm);
+        g_installed_lvm.store(L_vm, std::memory_order_release);
         if (is_game_datamodel(base, L_vm)) {
             std::vector<std::string> tp_scripts;
             {
@@ -304,9 +334,10 @@ int hooked_whsj_step(void* job, void* stats) {
             }
         }
         std::deque<PendingScript> batch;
-        {
+        if (g_has_queued_scripts.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lk(g_queue_mtx);
             if (!g_script_queue.empty()) batch.swap(g_script_queue);
+            g_has_queued_scripts.store(false, std::memory_order_release);
         }
         for (const auto& item : batch) {
             execute_on_vm(base, L_vm, item);
@@ -315,22 +346,27 @@ int hooked_whsj_step(void* job, void* stats) {
     }
 
     // Only drain user scripts on the most recently attached ScriptContext (Ugc Game VM, not background LuaApp)
-    void* active = g_active_sc.load(std::memory_order_acquire);
     if (active && active != sc) {
         return g_orig_whsj_step ? g_orig_whsj_step(job, stats) : 1;
     }
 
-    // Drain queued scripts BEFORE original step so task_defer schedules them in this frame
-    install_executor_env(base, L_vm);
-    std::deque<PendingScript> batch;
-    {
-        std::lock_guard<std::mutex> lk(g_queue_mtx);
-        if (!g_script_queue.empty()) {
-            batch.swap(g_script_queue);
-        }
+    // Fast path when no scripts are queued and env is already installed on this L_vm.
+    if (g_installed_lvm.load(std::memory_order_acquire) != L_vm) {
+        install_executor_env(base, L_vm);
+        g_installed_lvm.store(L_vm, std::memory_order_release);
     }
-    for (const auto& item : batch) {
-        execute_on_vm(base, L_vm, item);
+    if (g_has_queued_scripts.load(std::memory_order_acquire)) {
+        std::deque<PendingScript> batch;
+        {
+            std::lock_guard<std::mutex> lk(g_queue_mtx);
+            if (!g_script_queue.empty()) {
+                batch.swap(g_script_queue);
+            }
+            g_has_queued_scripts.store(false, std::memory_order_release);
+        }
+        for (const auto& item : batch) {
+            execute_on_vm(base, L_vm, item);
+        }
     }
 
     return g_orig_whsj_step ? g_orig_whsj_step(job, stats) : 1;
@@ -422,7 +458,7 @@ void monitor_loop() {
         }
 
         size_t pending_count = 0;
-        {
+        if (g_has_queued_scripts.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lk(g_queue_mtx);
             pending_count = g_script_queue.size();
         }
@@ -458,7 +494,7 @@ void monitor_loop() {
             stall_ticks = 0;
         }
 
-        const int sleep_ms = (!is_attached() || pending_count > 0) ? 50 : 250;
+        const int sleep_ms = (!is_attached() || pending_count > 0) ? 50 : 500;
         std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
     }
 }
@@ -606,6 +642,7 @@ void enqueue_script(std::string source, std::string chunk_name) {
         g_last_len.store(len, std::memory_order_relaxed);
         g_queued_count.fetch_add(1, std::memory_order_relaxed);
         g_script_queue.push_back({std::move(source), std::move(chunk_name)});
+        g_has_queued_scripts.store(true, std::memory_order_release);
     }
     if (!is_init) {
         std::string msg = "[Alterror] Queued " + chunk_copy + " (" + std::to_string(len) +

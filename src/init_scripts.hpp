@@ -7,112 +7,158 @@ inline constexpr const char kHookThunkLua[] =
 
 inline constexpr const char kInitHttpHookLua[] = R"LUA(
 local genv = getgenv()
-local render_steps = {}
+local render_steps = genv.__alterror_render_steps or {}
 genv.__alterror_render_steps = render_steps
-local cb_store = setmetatable({}, { __mode = "k" })
+local cb_store = genv.__alterror_callbacks or setmetatable({}, { __mode = "k" })
 genv.__alterror_callbacks = cb_store
 
-local mt = getrawmetatable(game)
-if type(mt) == "table" then
-    local was_ro = isreadonly(mt)
-    setreadonly(mt, false)
-    local orig_namecall = mt.__namecall
-    local orig_index = mt.__index
-    local orig_newindex = mt.__newindex
+local co_isyieldable = coroutine and coroutine.isyieldable
+local task_wait = task and task.wait
 
-    if type(orig_namecall) == "function" then
-        mt.__namecall = function(self, ...)
-            if checkcaller() then
-                local method = getnamecallmethod()
-                if self == game then
-                    if method == "HttpGet" or method == "HttpGetAsync" then
-                        return __alterror_httpget(...)
-                    elseif method == "HttpPost" or method == "HttpPostAsync" then
-                        return __alterror_httppost(...)
-                    elseif method == "GetObjects" then
-                        local id = ...
-                        return { game:GetService("InsertService"):LoadLocalAsset(id) }
-                    end
-                elseif method == "BindToRenderStep" then
-                    local name, prio, fn = ...
-                    if type(name) == "string" and type(fn) == "function" then
-                        render_steps[name] = { Name = name, Priority = prio, Function = fn }
-                    end
-                elseif method == "UnbindFromRenderStep" then
-                    local name = ...
-                    if type(name) == "string" then
-                        render_steps[name] = nil
-                    end
-                end
+local function async_http_call(url, method, headers, body, want_table)
+    if type(__alterror_http_start) ~= "function" then
+        if method == "POST" then
+            return __alterror_httppost(url, body or "", "application/json")
+        end
+        return __alterror_httpget(url)
+    end
+    local id = __alterror_http_start(url, method, headers, body)
+    if co_isyieldable and co_isyieldable() and task_wait then
+        while true do
+            local done, res = __alterror_http_poll(id, want_table)
+            if done then
+                return res
             end
-            return orig_namecall(self, ...)
+            task_wait()
         end
     end
+    return __alterror_http_wait(id, want_table)
+end
 
-    if type(orig_index) == "function" then
-        mt.__index = function(self, key)
-            if checkcaller() then
-                if self == game then
-                    if key == "HttpGet" or key == "HttpGetAsync" then
-                        return function(a, b, ...)
-                            if a == game then
-                                return __alterror_httpget(b, ...)
-                            end
-                            return __alterror_httpget(a, b, ...)
+local function httpget_fn(a, b, ...)
+    if a == game then
+        return async_http_call(b, "GET", nil, nil, false)
+    end
+    return async_http_call(a, "GET", nil, nil, false)
+end
+
+local function httppost_fn(a, b, c, ...)
+    if a == game then
+        local ctype = (type(c) == "string") and c or "application/json"
+        return async_http_call(b, "POST", { ["Content-Type"] = ctype }, ..., false)
+    end
+    local ctype = (type(b) == "string") and b or "application/json"
+    return async_http_call(a, "POST", { ["Content-Type"] = ctype }, c, false)
+end
+
+local function getobjects_fn(a, b)
+    local id = (a == game) and b or a
+    return { game:GetService("InsertService"):LoadLocalAsset(id) }
+end
+
+if type(__alterror_http_start) == "function" then
+    genv.request = function(opts)
+        if type(opts) ~= "table" then return nil end
+        local url = opts.Url or opts.url or ""
+        local method = type(opts.Method) == "string" and opts.Method or "GET"
+        local body = type(opts.Body) == "string" and opts.Body or ""
+        local headers = type(opts.Headers) == "table" and opts.Headers or nil
+        return async_http_call(url, method, headers, body, true)
+    end
+end
+
+if type(__alterror_install_instance_hooks) == "function" then
+    __alterror_install_instance_hooks(game, httpget_fn, httppost_fn, getobjects_fn)
+else
+    local mt = getrawmetatable(game)
+    if type(mt) == "table" then
+        local was_ro = isreadonly(mt)
+        setreadonly(mt, false)
+        local orig_namecall = mt.__namecall
+        local orig_index = mt.__index
+        local orig_newindex = mt.__newindex
+
+        if type(orig_namecall) == "function" then
+            mt.__namecall = function(self, ...)
+                if checkcaller() then
+                    local method = getnamecallmethod()
+                    if self == game then
+                        if method == "HttpGet" or method == "HttpGetAsync" then
+                            return httpget_fn(self, ...)
+                        elseif method == "HttpPost" or method == "HttpPostAsync" then
+                            return httppost_fn(self, ...)
+                        elseif method == "GetObjects" then
+                            return getobjects_fn(self, ...)
                         end
-                    elseif key == "HttpPost" or key == "HttpPostAsync" then
-                        return function(a, b, ...)
-                            if a == game then
-                                return __alterror_httppost(b, ...)
-                            end
-                            return __alterror_httppost(a, b, ...)
+                    elseif method == "BindToRenderStep" then
+                        local name, prio, fn = ...
+                        if type(name) == "string" and type(fn) == "function" then
+                            render_steps[name] = { Name = name, Priority = prio, Function = fn }
                         end
-                    elseif key == "GetObjects" then
-                        return function(_, id)
-                            return { game:GetService("InsertService"):LoadLocalAsset(id) }
-                        end
-                    end
-                elseif key == "BindToRenderStep" then
-                    local real_m = orig_index(self, key)
-                    if type(real_m) == "function" then
-                        return function(rs, name, prio, fn, ...)
-                            if type(name) == "string" and type(fn) == "function" then
-                                render_steps[name] = { Name = name, Priority = prio, Function = fn }
-                            end
-                            return real_m(rs, name, prio, fn, ...)
-                        end
-                    end
-                elseif key == "UnbindFromRenderStep" then
-                    local real_m = orig_index(self, key)
-                    if type(real_m) == "function" then
-                        return function(rs, name, ...)
-                            if type(name) == "string" then
-                                render_steps[name] = nil
-                            end
-                            return real_m(rs, name, ...)
+                    elseif method == "UnbindFromRenderStep" then
+                        local name = ...
+                        if type(name) == "string" then
+                            render_steps[name] = nil
                         end
                     end
                 end
+                return orig_namecall(self, ...)
             end
-            return orig_index(self, key)
         end
-    end
 
-    if type(orig_newindex) == "function" then
-        mt.__newindex = function(self, key, val)
-            if checkcaller() and (key == "OnInvoke" or key == "OnClientInvoke" or key == "OnServerInvoke") then
-                local t = cb_store[self]
-                if not t then
-                    t = {}
-                    cb_store[self] = t
+        if type(orig_index) == "function" then
+            mt.__index = function(self, key)
+                if checkcaller() then
+                    if self == game then
+                        if key == "HttpGet" or key == "HttpGetAsync" then
+                            return httpget_fn
+                        elseif key == "HttpPost" or key == "HttpPostAsync" then
+                            return httppost_fn
+                        elseif key == "GetObjects" then
+                            return getobjects_fn
+                        end
+                    elseif key == "BindToRenderStep" then
+                        local real_m = orig_index(self, key)
+                        if type(real_m) == "function" then
+                            return function(rs, name, prio, fn, ...)
+                                if type(name) == "string" and type(fn) == "function" then
+                                    render_steps[name] = { Name = name, Priority = prio, Function = fn }
+                                end
+                                return real_m(rs, name, prio, fn, ...)
+                            end
+                        end
+                    elseif key == "UnbindFromRenderStep" then
+                        local real_m = orig_index(self, key)
+                        if type(real_m) == "function" then
+                            return function(rs, name, ...)
+                                if type(name) == "string" then
+                                    render_steps[name] = nil
+                                end
+                                return real_m(rs, name, ...)
+                            end
+                        end
+                    end
                 end
-                t[key] = val
+                return orig_index(self, key)
             end
-            return orig_newindex(self, key, val)
         end
-    end
 
-    if was_ro then setreadonly(mt, true) end
+        if type(orig_newindex) == "function" then
+            mt.__newindex = function(self, key, val)
+                if checkcaller() and (key == "OnInvoke" or key == "OnClientInvoke" or key == "OnServerInvoke") then
+                    local t = cb_store[self]
+                    if not t then
+                        t = {}
+                        cb_store[self] = t
+                    end
+                    t[key] = val
+                end
+                return orig_newindex(self, key, val)
+            end
+        end
+
+        if was_ro then setreadonly(mt, true) end
+    end
 end
 )LUA";
 
@@ -760,119 +806,208 @@ end
 
 do
     local signal_buckets = {}
+    local function sig_eq(a, b)
+        return a == b
+    end
+    local function bucket_key(sig)
+        if type(__alterror_signal_key) == "function" then
+            return __alterror_signal_key(sig) or 0
+        end
+        return 0
+    end
     local function get_bucket(sig, create)
-        for i = #signal_buckets, 1, -1 do
-            local b = signal_buckets[i]
-            local ok, eq = pcall(function() return b.sig == sig end)
-            if ok and eq then return b end
+        local key = bucket_key(sig)
+        local list = signal_buckets[key]
+        if list then
+            for i = #list, 1, -1 do
+                local b = list[i]
+                local entries = b.entries
+                if #entries == 0 then
+                    table.remove(list, i)
+                else
+                    local ok, eq = pcall(sig_eq, b.sig, sig)
+                    if ok and eq then
+                        return b
+                    end
+                end
+            end
+            if #list == 0 then
+                signal_buckets[key] = nil
+            end
         end
         if not create then return nil end
-        local b = { sig = sig, entries = {} }
-        table.insert(signal_buckets, b)
+        local b = { sig = sig, key = key, entries = {} }
+        if not list then
+            list = { b }
+            signal_buckets[key] = list
+        else
+            table.insert(list, b)
+        end
         return b
+    end
+
+    local function remove_bucket_entry(b, entry)
+        local entries = b.entries
+        for i = #entries, 1, -1 do
+            if entries[i] == entry then
+                table.remove(entries, i)
+            end
+        end
+        if #entries == 0 then
+            local list = signal_buckets[b.key]
+            if list then
+                for i = #list, 1, -1 do
+                    if list[i] == b then
+                        table.remove(list, i)
+                        break
+                    end
+                end
+                if #list == 0 then
+                    signal_buckets[b.key] = nil
+                end
+            end
+        end
+    end
+
+    local cached_connect = nil
+    local cached_once = nil
+    local orig_idx_ref = nil
+
+    local function wrapped_connect(sig, method_fn, is_once, fn)
+        if type(fn) ~= "function" then
+            return method_fn(sig, fn)
+        end
+        local b = get_bucket(sig, true)
+        local entry
+        entry = {
+            Function = fn,
+            Enabled = true,
+            Thread = coroutine.running(),
+            LuaConnection = not iscclosure(fn),
+            ForeignState = false,
+            _conn = nil,
+        }
+        function entry:Disable()
+            self.Enabled = false
+        end
+        function entry:Enable()
+            self.Enabled = true
+        end
+        function entry:Fire(...)
+            if self.Enabled then
+                task.spawn(self.Function, ...)
+            end
+        end
+        function entry:Defer(...)
+            if self.Enabled then
+                task.defer(self.Function, ...)
+            end
+        end
+        function entry:Disconnect()
+            self.Enabled = false
+            if self._conn and self._conn.Connected then
+                self._conn:Disconnect()
+            end
+            remove_bucket_entry(b, self)
+        end
+
+        local real_conn = method_fn(sig, function(...)
+            local should_run = entry.Enabled
+            if is_once then
+                entry.Enabled = false
+                remove_bucket_entry(b, entry)
+            end
+            if should_run then
+                return fn(...)
+            end
+        end)
+        entry._conn = real_conn
+        table.insert(b.entries, entry)
+        return real_conn
     end
 
     local ok_sig, sample_sig = pcall(function() return game.Changed end)
     if ok_sig and sample_sig then
-        if type(__alterror_disable_udatadirect) == "function" then
-            __alterror_disable_udatadirect(sample_sig)
-        end
         local smt = getrawmetatable(sample_sig)
         if type(smt) == "table" then
-            local was_ro = isreadonly(smt)
-            setreadonly(smt, false)
-            local orig_idx = smt.__index
-            local orig_nc = smt.__namecall
+            orig_idx_ref = smt.__index
+            if type(orig_idx_ref) == "function" then
+                local ok_c, c_fn = pcall(orig_idx_ref, sample_sig, "Connect")
+                if ok_c and type(c_fn) == "function" then cached_connect = c_fn end
+                local ok_o, o_fn = pcall(orig_idx_ref, sample_sig, "Once")
+                if ok_o and type(o_fn) == "function" then cached_once = o_fn end
+            elseif type(orig_idx_ref) == "table" then
+                cached_connect = orig_idx_ref.Connect
+                cached_once = orig_idx_ref.Once
+            end
 
-            local function wrapped_connect(sig, method_fn, is_once, fn)
-                if type(fn) ~= "function" then
-                    return method_fn(sig, fn)
-                end
-                local entry
-                entry = {
-                    Function = fn,
-                    Enabled = true,
-                    Thread = coroutine.running(),
-                    LuaConnection = not iscclosure(fn),
-                    ForeignState = false,
-                    _conn = nil,
+            if type(__alterror_install_signal_hooks) == "function" then
+                local wrapped_method_cache = {
+                    [false] = setmetatable({}, { __mode = "kv" }),
+                    [true]  = setmetatable({}, { __mode = "kv" }),
                 }
-                function entry:Disable()
-                    self.Enabled = false
-                end
-                function entry:Enable()
-                    self.Enabled = true
-                end
-                function entry:Fire(...)
-                    if self.Enabled then
-                        task.spawn(self.Function, ...)
+                local function wrap_sig_connect(sig, is_once, fn)
+                    local m = is_once and cached_once or cached_connect
+                    if type(m) ~= "function" and type(orig_idx_ref) == "function" then
+                        m = orig_idx_ref(sig, is_once and "Once" or "Connect")
                     end
-                end
-                function entry:Defer(...)
-                    if self.Enabled then
-                        task.defer(self.Function, ...)
+                    if type(m) ~= "function" then
+                        return is_once and sig:Once(fn) or sig:Connect(fn)
                     end
+                    return wrapped_connect(sig, m, is_once, fn)
                 end
-                function entry:Disconnect()
-                    self.Enabled = false
-                    if self._conn and self._conn.Connected then
-                        self._conn:Disconnect()
+                local function wrap_sig_index(real_m, is_once)
+                    local cache = wrapped_method_cache[is_once]
+                    local cached = cache[real_m]
+                    if cached then return cached end
+                    local w = function(s, fn)
+                        return wrapped_connect(s, real_m, is_once, fn)
                     end
-                    local b = get_bucket(sig, false)
-                    if b then
-                        for i = #b.entries, 1, -1 do
-                            if b.entries[i] == self then
-                                table.remove(b.entries, i)
-                            end
-                        end
-                    end
+                    cache[real_m] = w
+                    return w
                 end
+                __alterror_install_signal_hooks(sample_sig, wrap_sig_connect, wrap_sig_index)
+            else
+                if type(__alterror_disable_udatadirect) == "function" then
+                    __alterror_disable_udatadirect(sample_sig)
+                end
+                local was_ro = isreadonly(smt)
+                setreadonly(smt, false)
+                local orig_idx = smt.__index
+                local orig_nc = smt.__namecall
 
-                local real_conn = method_fn(sig, function(...)
-                    if is_once then
-                        entry.Enabled = false
-                    end
-                    if entry.Enabled then
-                        return fn(...)
-                    end
-                end)
-                entry._conn = real_conn
-                local b = get_bucket(sig, true)
-                table.insert(b.entries, entry)
-                return real_conn
-            end
-
-            if type(orig_idx) == "function" then
-                smt.__index = function(self, key)
-                    if checkcaller() and (key == "Connect" or key == "connect" or key == "Once") then
-                        local m = orig_idx(self, key)
-                        if type(m) == "function" then
-                            return function(s, fn)
-                                return wrapped_connect(s, m, key == "Once", fn)
-                            end
-                        end
-                        return m
-                    end
-                    return orig_idx(self, key)
-                end
-            end
-
-            if type(orig_nc) == "function" then
-                smt.__namecall = function(self, ...)
-                    if checkcaller() then
-                        local method = getnamecallmethod()
-                        if method == "Connect" or method == "connect" or method == "Once" then
-                            local m = type(orig_idx) == "function" and orig_idx(self, method) or orig_idx[method]
+                if type(orig_idx) == "function" then
+                    smt.__index = function(self, key)
+                        if checkcaller() and (key == "Connect" or key == "connect" or key == "Once") then
+                            local m = orig_idx(self, key)
                             if type(m) == "function" then
-                                return wrapped_connect(self, m, method == "Once", ...)
+                                return function(s, fn)
+                                    return wrapped_connect(s, m, key == "Once", fn)
+                                end
+                            end
+                            return m
+                        end
+                        return orig_idx(self, key)
+                    end
+                end
+
+                if type(orig_nc) == "function" then
+                    smt.__namecall = function(self, ...)
+                        if checkcaller() then
+                            local method = getnamecallmethod()
+                            if method == "Connect" or method == "connect" or method == "Once" then
+                                local m = type(orig_idx) == "function" and orig_idx(self, method) or orig_idx[method]
+                                if type(m) == "function" then
+                                    return wrapped_connect(self, m, method == "Once", ...)
+                                end
                             end
                         end
+                        return orig_nc(self, ...)
                     end
-                    return orig_nc(self, ...)
                 end
-            end
 
-            if was_ro then setreadonly(smt, true) end
+                if was_ro then setreadonly(smt, true) end
+            end
         end
     end
 
@@ -880,13 +1015,17 @@ do
         local b = get_bucket(sig, false)
         if not b then return {} end
         local out = {}
-        for i = #b.entries, 1, -1 do
-            local e = b.entries[i]
+        local entries = b.entries
+        for i = #entries, 1, -1 do
+            local e = entries[i]
             if e._conn and not e._conn.Connected then
-                table.remove(b.entries, i)
+                table.remove(entries, i)
             else
                 table.insert(out, 1, e)
             end
+        end
+        if #entries == 0 then
+            remove_bucket_entry(b, nil)
         end
         return out
     end
@@ -1110,53 +1249,75 @@ do
             else
                 inst = Instance.new("Frame")
                 inst.BorderSizePixel = 0
+                inst.BackgroundColor3 = props.Color
+                inst.BackgroundTransparency = 1 - props.Transparency
                 if kind == "Circle" then
                     local uc = Instance.new("UICorner")
                     uc.CornerRadius = UDim.new(1, 0)
                     uc.Parent = inst
+                elseif kind == "Line" then
+                    inst.AnchorPoint = Vector2.new(0.5, 0.5)
                 end
             end
             inst.Visible = false
+            inst.ZIndex = props.ZIndex
             if gui then
                 inst.Parent = gui
             end
         end)
 
         local obj = {}
-        local function sync()
+        local function apply_prop(k, v)
             if not inst or not inst.Parent then return end
-            pcall(function()
-                inst.Visible = props.Visible
-                inst.ZIndex = props.ZIndex
-                if kind == "Square" then
-                    inst.Position = UDim2.fromOffset(props.Position.X, props.Position.Y)
-                    inst.Size = UDim2.fromOffset(props.Size.X, props.Size.Y)
-                    inst.BackgroundColor3 = props.Color
-                    inst.BackgroundTransparency = 1 - props.Transparency
-                elseif kind == "Circle" then
-                    local d = props.Radius * 2
-                    inst.Position = UDim2.fromOffset(props.Position.X - props.Radius, props.Position.Y - props.Radius)
-                    inst.Size = UDim2.fromOffset(d, d)
-                    inst.BackgroundColor3 = props.Color
-                    inst.BackgroundTransparency = 1 - props.Transparency
-                elseif kind == "Text" then
-                    inst.Position = UDim2.fromOffset(props.Position.X, props.Position.Y)
-                    inst.Text = props.Text
-                    inst.TextColor3 = props.Color
-                    inst.TextTransparency = 1 - props.Transparency
-                    inst.TextSize = type(props.Size) == "number" and props.Size or 16
-                elseif kind == "Line" then
+            if k == "Visible" then
+                inst.Visible = v
+            elseif k == "ZIndex" then
+                inst.ZIndex = v
+            elseif k == "Transparency" then
+                if kind == "Text" then
+                    inst.TextTransparency = 1 - v
+                else
+                    inst.BackgroundTransparency = 1 - v
+                end
+            elseif k == "Color" then
+                if kind == "Text" then
+                    inst.TextColor3 = v
+                else
+                    inst.BackgroundColor3 = v
+                end
+            elseif kind == "Square" then
+                if k == "Position" then
+                    inst.Position = UDim2.fromOffset(v.X, v.Y)
+                elseif k == "Size" then
+                    inst.Size = UDim2.fromOffset(v.X, v.Y)
+                end
+            elseif kind == "Circle" then
+                if k == "Position" or k == "Radius" then
+                    local r = props.Radius
+                    inst.Position = UDim2.fromOffset(props.Position.X - r, props.Position.Y - r)
+                    if k == "Radius" then
+                        local d = r * 2
+                        inst.Size = UDim2.fromOffset(d, d)
+                    end
+                end
+            elseif kind == "Text" then
+                if k == "Text" then
+                    inst.Text = v
+                elseif k == "Position" then
+                    inst.Position = UDim2.fromOffset(v.X, v.Y)
+                elseif k == "Size" and type(v) == "number" then
+                    inst.TextSize = v
+                end
+            elseif kind == "Line" then
+                if k == "From" or k == "To" or k == "Thickness" then
                     local dx = props.To.X - props.From.X
                     local dy = props.To.Y - props.From.Y
                     local len = math.sqrt(dx * dx + dy * dy)
-                    inst.AnchorPoint = Vector2.new(0.5, 0.5)
-                    inst.Position = UDim2.fromOffset((props.From.X + props.To.X) / 2, (props.From.Y + props.To.Y) / 2)
+                    inst.Position = UDim2.fromOffset((props.From.X + props.To.X) * 0.5, (props.From.Y + props.To.Y) * 0.5)
                     inst.Size = UDim2.fromOffset(len, math.max(1, props.Thickness))
                     inst.Rotation = math.deg(math.atan2(dy, dx))
-                    inst.BackgroundColor3 = props.Color
-                    inst.BackgroundTransparency = 1 - props.Transparency
                 end
-            end)
+            end
         end
 
         local mt = {
@@ -1170,8 +1331,9 @@ do
                 return props[k]
             end,
             __newindex = function(_, k, v)
+                if props[k] == v then return end
                 props[k] = v
-                sync()
+                pcall(apply_prop, k, v)
             end,
         }
         setmetatable(obj, mt)

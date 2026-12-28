@@ -723,15 +723,54 @@ int l_disable_udatadirect(lua_State* L) {
     return 0;
 }
 
-void test_udata_direct_get(lua_State* L, void* /*data*/, int /*atom*/, uint16_t* /*slot*/, int /*utag*/) {
+void test_udata_direct_get(lua_State* L, void* /*data*/, int /*atom*/, uint16_t* slot, int /*utag*/) {
+    if (slot) *slot = 7;
     lua_pushstring(L, "direct");
 }
 
 void test_udata_direct_set(lua_State* /*L*/, void* /*data*/, int /*atom*/, uint16_t* /*slot*/, int /*utag*/) {
 }
 
-int test_udata_direct_namecall(lua_State* L, void* /*data*/, int /*atom*/, uint16_t* /*slot*/, int /*utag*/) {
+int test_udata_direct_namecall(lua_State* L, void* /*data*/, int /*atom*/, uint16_t* slot, int /*utag*/) {
+    if (slot) *slot = 9;
     lua_pushstring(L, "direct_nc");
+    return 1;
+}
+
+int test_udata_yield_cont(lua_State* L, int /*status*/) {
+    return lua_gettop(L);
+}
+
+int test_udata_wrapped_namecall(lua_State* L, void* data, int atom, uint16_t* slot, int utag) {
+    if (get_tid(L) >= 8 && L->namecall) {
+        const char* m = getstr(L->namecall);
+        if (m && std::strcmp(m, "YieldEcho") == 0) {
+            const int nargs = lua_gettop(L);
+            lua_rawgetfield(L, LUA_REGISTRYINDEX, "__test_yield_cont_cl");
+            if (lua_isfunction(L, -1)) {
+                L->ci->func->value.gc = const_cast<GCObject*>(reinterpret_cast<const GCObject*>(lua_topointer(L, -1)));
+                L->ci->func->tt = LUA_TFUNCTION;
+            }
+            lua_pop(L, 1);
+            lua_rawgetfield(L, LUA_REGISTRYINDEX, "__test_yield_echo_fn");
+            if (lua_isfunction(L, -1)) {
+                lua_insert(L, 1);
+                const int rc = lua_callyieldable(L, nargs, LUA_MULTRET);
+                if (rc < 0) return -1;
+                return lua_gettop(L);
+            }
+            lua_pop(L, 1);
+        }
+    }
+    return test_udata_direct_namecall(L, data, atom, slot, utag);
+}
+
+int l_signal_bucket_key_host(lua_State* L) {
+    if (lua_type(L, 1) != LUA_TUSERDATA) {
+        lua_pushnumber(L, 0.0);
+        return 1;
+    }
+    lua_pushnumber(L, static_cast<double>(reinterpret_cast<uintptr_t>(lua_touserdata(L, 1)) & ((1ULL << 53) - 1)));
     return 1;
 }
 
@@ -2926,6 +2965,7 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "getnamecallmethod", l_getnamecallmethod);
     reg_fn(L, -1, "setnamecallmethod", l_setnamecallmethod);
     reg_fn(L, -1, "__alterror_disable_udatadirect", l_disable_udatadirect);
+    reg_fn(L, -1, "__alterror_signal_key", l_signal_bucket_key_host);
     reg_fn(L, -1, "getgc", l_getgc);
     reg_fn(L, -1, "filtergc", l_filtergc);
     reg_fn(L, -1, "getinstances", l_getinstances);
@@ -3158,6 +3198,28 @@ int main(int argc, char** argv) {
         lua_setmetatable(exec_L, -2);
         lua_setglobal(exec_L, "__ud_direct_probe");
 
+        lua_pushcclosurek(exec_L, test_udata_yield_cont, "__test_yield_cont_cl", 0, test_udata_yield_cont);
+        lua_rawsetfield(exec_L, LUA_REGISTRYINDEX, "__test_yield_cont_cl");
+
+        lua_newtable(exec_L);
+        lua_pushcfunction(exec_L, [](lua_State* SL) -> int {
+            lua_pushstring(SL, "mt_idx3");
+            return 1;
+        }, "mt_idx3");
+        lua_setfield(exec_L, -2, "__index");
+        lua_pushcfunction(exec_L, [](lua_State* SL) -> int {
+            lua_pushstring(SL, "mt_nc3");
+            return 1;
+        }, "mt_nc3");
+        lua_setfield(exec_L, -2, "__namecall");
+        lua_setuserdatametatable(exec_L, 3);
+        lua_registeruserdatadirectaccess(exec_L, 3, test_udata_direct_get, test_udata_direct_set, test_udata_wrapped_namecall);
+
+        lua_newuserdatatagged(exec_L, sizeof(int), 3);
+        lua_getuserdatametatable(exec_L, 3);
+        lua_setmetatable(exec_L, -2);
+        lua_setglobal(exec_L, "__ud_wrapped_probe");
+
         static const char kFixTestsLua[] = R"LUA(
             local u = __ud_direct_probe
             local function probe_get(x) return x.Foo end
@@ -3332,6 +3394,27 @@ int main(int argc, char** argv) {
             assert(vim._events[10][1] == "key" and vim._events[10][2] == false and vim._events[10][3] == "A")
             assert(vim._events[11][1] == "key" and vim._events[11][2] == true and vim._events[11][3] == "Space")
             assert(vim._events[12][1] == "key" and vim._events[12][2] == false and vim._events[12][3] == "Space")
+
+            -- Wrapped udatadirect: non-executor thread uses fast native path; executor YieldEcho yields cleanly across LOP_NAMECALLUDATA
+            local wp = __ud_wrapped_probe
+            getreg().__test_yield_echo_fn = function(self, msg)
+                local v = coroutine.yield(msg)
+                return "resumed:" .. tostring(v)
+            end
+            local prev_id = getthreadidentity()
+            setthreadidentity(2)
+            assert(wp.Foo == "direct", "wrapped udatadirect GET should stay direct for game threads")
+            assert(wp:Ping() == "direct_nc", "wrapped udatadirect NAMECALL should stay direct for game threads")
+            setthreadidentity(prev_id)
+
+            local yco = coroutine.create(function()
+                return wp:YieldEcho("ping")
+            end)
+            local ok1, v1 = coroutine.resume(yco)
+            assert(ok1 and v1 == "ping" and coroutine.status(yco) == "suspended", "YieldEcho did not yield cleanly")
+            local ok2, v2 = coroutine.resume(yco, "pong")
+            assert(ok2 and v2 == "resumed:pong" and coroutine.status(yco) == "dead",
+                "YieldEcho resume mismatch: " .. tostring(v2))
         )LUA";
         g_thread_ids[exec_L] = 8;
         std::string fx_err;

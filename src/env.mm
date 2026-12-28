@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -196,6 +197,14 @@ constexpr const char* kRegRenv     = "__alterror_renv";
 constexpr const char* kRegClosures = "__alterror_closures";
 constexpr const char* kRegHooks    = "__alterror_hooks";
 constexpr const char* kRegOrigHooks= "__alterror_orig_hooks";
+constexpr const char* kRegYieldCont        = "__alterror_reg_yield_cont";
+constexpr const char* kRegHttpGetFn        = "__alterror_reg_httpget_fn";
+constexpr const char* kRegHttpPostFn       = "__alterror_reg_httppost_fn";
+constexpr const char* kRegGetObjectsFn     = "__alterror_reg_getobjects_fn";
+constexpr const char* kRegWrapSigConnectFn = "__alterror_reg_wrap_sig_connect_fn";
+constexpr const char* kRegWrapSigIndexFn   = "__alterror_reg_wrap_sig_index_fn";
+constexpr const char* kRegRenderSteps      = "__alterror_render_steps";
+constexpr const char* kRegCallbacks        = "__alterror_callbacks";
 
 struct TempBuffer {
     lua_State* L = nullptr;
@@ -472,6 +481,55 @@ inline void pop(lua_State* L, int n) {
 
 inline void push_std_string(lua_State* L, const std::string& s) {
     g_api.pushlstring(L, s.data(), s.size());
+}
+
+inline bool thread_is_executor(lua_State* T) noexcept {
+    if (!T) return false;
+    const uintptr_t es = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(T) + rbx::offsets::extraspace::lua_state_off);
+    if (!es) return false;
+    const int32_t id = *reinterpret_cast<const int32_t*>(es + rbx::offsets::extraspace::identity);
+    return id >= static_cast<int32_t>(rbx::offsets::identity::executor_level);
+}
+
+inline bool tstr_view_at_stack(lua_State* L, int idx, const char*& out_str, uint32_t& out_len) noexcept {
+    const uint8_t* tv = stack_tvalue_at(L, idx);
+    if (!tv || *reinterpret_cast<const int32_t*>(tv + rbx_struct::tvalue_tt_off) != LUA_TSTRING) {
+        return false;
+    }
+    const uint8_t* ts = *reinterpret_cast<const uint8_t* const*>(tv);
+    if (!ts) return false;
+    out_len = *reinterpret_cast<const uint32_t*>(ts + rbx_struct::tstr_len);
+    out_str = reinterpret_cast<const char*>(ts + rbx_struct::tstr_data);
+    return true;
+}
+
+inline bool tstr_view_namecall(lua_State* L, const char*& out_str, uint32_t& out_len) noexcept {
+    const uint8_t* ts = *reinterpret_cast<const uint8_t* const*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_namecall);
+    if (!ts) return false;
+    out_len = *reinterpret_cast<const uint32_t*>(ts + rbx_struct::tstr_len);
+    out_str = reinterpret_cast<const char*>(ts + rbx_struct::tstr_data);
+    return true;
+}
+
+int c_yield_cont(lua_State* L, int /*status*/) {
+    return g_api.gettop(L);
+}
+
+inline void set_current_ci_func_yield_cont(lua_State* L) {
+    const uintptr_t ci = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_ci);
+    uint8_t* func_tv = ci ? *reinterpret_cast<uint8_t* const*>(ci + rbx_struct::ci_func) : nullptr;
+    if (!func_tv) return;
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegYieldCont);
+    if (g_api.type(L, -1) == LUA_TFUNCTION) {
+        const uint8_t* src_tv = stack_tvalue_at(L, -1);
+        if (src_tv) {
+            std::memcpy(func_tv, src_tv, rbx_struct::tvalue_size);
+        }
+    }
+    pop(L, 1);
 }
 
 struct CallS {
@@ -1151,6 +1209,617 @@ int l_disable_udatadirect(lua_State* L) {
     return 0;
 }
 
+// Fast C hooks + udatadirect wrappers for Instance & RBXScriptSignal so game scripts
+// continue running on Luau 0.750's native udatadirect fast-path instead of deoptimizing.
+enum class InstHookKind : uint8_t {
+    None = 0,
+    HttpGet,
+    HttpPost,
+    GetObjects,
+    BindToRenderStep,
+    UnbindFromRenderStep,
+};
+
+inline InstHookKind classify_inst_key(const char* s, uint32_t len) noexcept {
+    switch (len) {
+        case 7:
+            return (std::memcmp(s, "HttpGet", 7) == 0) ? InstHookKind::HttpGet : InstHookKind::None;
+        case 8:
+            return (std::memcmp(s, "HttpPost", 8) == 0) ? InstHookKind::HttpPost : InstHookKind::None;
+        case 10:
+            return (std::memcmp(s, "GetObjects", 10) == 0) ? InstHookKind::GetObjects : InstHookKind::None;
+        case 12:
+            return (std::memcmp(s, "HttpGetAsync", 12) == 0) ? InstHookKind::HttpGet : InstHookKind::None;
+        case 13:
+            return (std::memcmp(s, "HttpPostAsync", 13) == 0) ? InstHookKind::HttpPost : InstHookKind::None;
+        case 16:
+            return (std::memcmp(s, "BindToRenderStep", 16) == 0) ? InstHookKind::BindToRenderStep : InstHookKind::None;
+        case 20:
+            return (std::memcmp(s, "UnbindFromRenderStep", 20) == 0) ? InstHookKind::UnbindFromRenderStep : InstHookKind::None;
+        default:
+            return InstHookKind::None;
+    }
+}
+
+inline bool is_callback_prop(const char* s, uint32_t len) noexcept {
+    if (len == 8) return std::memcmp(s, "OnInvoke", 8) == 0;
+    if (len == 14) {
+        return std::memcmp(s, "OnClientInvoke", 14) == 0 ||
+               std::memcmp(s, "OnServerInvoke", 14) == 0;
+    }
+    return false;
+}
+
+inline int classify_sig_key(const char* s, uint32_t len) noexcept {
+    if (len == 7 && (std::memcmp(s, "Connect", 7) == 0 || std::memcmp(s, "connect", 7) == 0)) {
+        return 1;
+    }
+    if (len == 4 && std::memcmp(s, "Once", 4) == 0) {
+        return 2;
+    }
+    return 0;
+}
+
+bool is_stack1_game_instance(lua_State* L) {
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegRenv);
+    if (g_api.type(L, -1) != LUA_TTABLE) {
+        pop(L, 1);
+        return false;
+    }
+    g_api.rawgetfield(L, -1, "game");
+    bool match = false;
+    if (g_api.type(L, -1) == LUA_TUSERDATA) {
+        if (g_api.rawequal(L, 1, -1)) {
+            match = true;
+        } else {
+            void* u1 = g_api.touserdata(L, 1);
+            void* u2 = g_api.touserdata(L, -1);
+            if (u1 && u2 && *reinterpret_cast<void* const*>(u1) == *reinterpret_cast<void* const*>(u2)) {
+                match = true;
+            }
+        }
+    }
+    pop(L, 2);
+    return match;
+}
+
+void record_render_step_call(lua_State* L, bool is_bind) {
+    if (g_api.gettop(L) < 2 || g_api.type(L, 2) != LUA_TSTRING) return;
+    if (is_bind && (g_api.gettop(L) < 4 || g_api.type(L, 4) != LUA_TFUNCTION)) return;
+    const int saved_top = g_api.gettop(L);
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegRenderSteps);
+    if (g_api.type(L, -1) == LUA_TTABLE) {
+        g_api.pushvalue(L, 2);
+        if (is_bind) {
+            g_api.createtable(L, 0, 3);
+            g_api.pushvalue(L, 2);
+            g_api.setfield(L, -2, "Name");
+            g_api.pushvalue(L, 3);
+            g_api.setfield(L, -2, "Priority");
+            g_api.pushvalue(L, 4);
+            g_api.setfield(L, -2, "Function");
+        } else {
+            g_api.pushnil(L);
+        }
+        g_api.rawset(L, -3);
+    }
+    g_api.settop(L, saved_top);
+}
+
+void record_callback_prop(lua_State* L, int self_idx, int key_idx, int val_idx) {
+    const int saved_top = g_api.gettop(L);
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegCallbacks);
+    if (g_api.type(L, -1) == LUA_TTABLE) {
+        g_api.pushvalue(L, self_idx);
+        g_api.rawget(L, -2);
+        if (g_api.type(L, -1) != LUA_TTABLE) {
+            pop(L, 1);
+            g_api.createtable(L, 0, 2);
+            g_api.pushvalue(L, self_idx);
+            g_api.pushvalue(L, -2);
+            g_api.rawset(L, -4);
+        }
+        g_api.pushvalue(L, key_idx);
+        g_api.pushvalue(L, val_idx);
+        g_api.rawset(L, -3);
+    }
+    g_api.settop(L, saved_top);
+}
+
+int c_renderstep_method_wrapper(lua_State* L) {
+    constexpr int LUA_UPVALUE1 = -10003;
+    constexpr int LUA_UPVALUE2 = -10004;
+    if (thread_is_executor(L)) {
+        const bool is_bind = (g_api.toboolean(L, LUA_UPVALUE2) != 0);
+        record_render_step_call(L, is_bind);
+    }
+    const int nargs = g_api.gettop(L);
+    g_api.pushvalue(L, LUA_UPVALUE1);
+    g_api.insert(L, 1);
+    if (g_api.callyieldable) {
+        const int rc = g_api.callyieldable(L, nargs, LUA_MULTRET);
+        if (rc < 0) return -1;
+        return g_api.gettop(L);
+    }
+    g_api.call(L, nargs, LUA_MULTRET);
+    return g_api.gettop(L);
+}
+
+void wrap_renderstep_method_on_top(lua_State* L, bool is_bind) {
+    g_api.pushboolean(L, is_bind ? 1 : 0);
+    g_api.pushcclosurek(L, c_renderstep_method_wrapper,
+                        is_bind ? "BindToRenderStep" : "UnbindFromRenderStep",
+                        2, c_yield_cont);
+}
+
+int invoke_reg_fn_self_call(lua_State* L, const char* reg_key, bool swap_ci_func) {
+    const int nargs = g_api.gettop(L);
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, reg_key);
+    if (g_api.type(L, -1) != LUA_TFUNCTION) {
+        pop(L, 1);
+        return -2;
+    }
+    g_api.insert(L, 1);
+    if (swap_ci_func) {
+        set_current_ci_func_yield_cont(L);
+    }
+    if (g_api.callyieldable) {
+        const int rc = g_api.callyieldable(L, nargs, LUA_MULTRET);
+        if (rc < 0) return -1;
+        return g_api.gettop(L);
+    }
+    g_api.call(L, nargs, LUA_MULTRET);
+    return g_api.gettop(L);
+}
+
+using UdataDirectAccessFn = void (*)(lua_State*, void*, int, uint16_t*, int);
+using UdataDirectNamecallFn = int (*)(lua_State*, void*, int, uint16_t*, int);
+
+struct UdataHookSlots {
+    std::atomic<UdataDirectAccessFn>   orig_index{nullptr};
+    std::atomic<UdataDirectAccessFn>   orig_newindex{nullptr};
+    std::atomic<UdataDirectNamecallFn> orig_namecall{nullptr};
+};
+
+UdataHookSlots g_udata_hooks[rbx_struct::utag_limit];
+
+void udata_inst_index(lua_State* L, void* data, int atom, uint16_t* cachedslot, int utag) {
+    const auto orig = (utag >= 0 && utag < rbx_struct::utag_limit)
+                          ? g_udata_hooks[utag].orig_index.load(std::memory_order_acquire)
+                          : nullptr;
+    if (thread_is_executor(L)) {
+        const char* key = nullptr;
+        uint32_t klen = 0;
+        if (tstr_view_at_stack(L, 2, key, klen)) {
+            const InstHookKind kind = classify_inst_key(key, klen);
+            if (kind == InstHookKind::HttpGet || kind == InstHookKind::HttpPost ||
+                kind == InstHookKind::GetObjects) {
+                if (is_stack1_game_instance(L)) {
+                    const char* rk = (kind == InstHookKind::HttpGet)
+                                         ? kRegHttpGetFn
+                                         : ((kind == InstHookKind::HttpPost) ? kRegHttpPostFn : kRegGetObjectsFn);
+                    g_api.rawgetfield(L, LUA_REGISTRYINDEX, rk);
+                    if (g_api.type(L, -1) == LUA_TFUNCTION) {
+                        return;
+                    }
+                    pop(L, 1);
+                }
+            } else if (kind == InstHookKind::BindToRenderStep ||
+                       kind == InstHookKind::UnbindFromRenderStep) {
+                if (orig) {
+                    uint16_t local_slot = *cachedslot;
+                    orig(L, data, atom, &local_slot, utag);
+                    if (g_api.type(L, -1) == LUA_TFUNCTION) {
+                        wrap_renderstep_method_on_top(L, kind == InstHookKind::BindToRenderStep);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    if (orig) {
+        orig(L, data, atom, cachedslot, utag);
+    } else {
+        g_api.pushnil(L);
+    }
+}
+
+void udata_inst_newindex(lua_State* L, void* data, int atom, uint16_t* cachedslot, int utag) {
+    const auto orig = (utag >= 0 && utag < rbx_struct::utag_limit)
+                          ? g_udata_hooks[utag].orig_newindex.load(std::memory_order_acquire)
+                          : nullptr;
+    if (thread_is_executor(L)) {
+        const char* key = nullptr;
+        uint32_t klen = 0;
+        if (tstr_view_at_stack(L, 2, key, klen) && is_callback_prop(key, klen)) {
+            record_callback_prop(L, 1, 2, 3);
+        }
+    }
+    if (orig) {
+        orig(L, data, atom, cachedslot, utag);
+    }
+}
+
+int udata_inst_namecall(lua_State* L, void* data, int atom, uint16_t* cachedslot, int utag) {
+    const auto orig = (utag >= 0 && utag < rbx_struct::utag_limit)
+                          ? g_udata_hooks[utag].orig_namecall.load(std::memory_order_acquire)
+                          : nullptr;
+    if (thread_is_executor(L)) {
+        const char* m = nullptr;
+        uint32_t mlen = 0;
+        if (tstr_view_namecall(L, m, mlen)) {
+            const InstHookKind kind = classify_inst_key(m, mlen);
+            if (kind == InstHookKind::HttpGet || kind == InstHookKind::HttpPost ||
+                kind == InstHookKind::GetObjects) {
+                if (is_stack1_game_instance(L)) {
+                    const char* rk = (kind == InstHookKind::HttpGet)
+                                         ? kRegHttpGetFn
+                                         : ((kind == InstHookKind::HttpPost) ? kRegHttpPostFn : kRegGetObjectsFn);
+                    const int rc = invoke_reg_fn_self_call(L, rk, /*swap_ci_func=*/true);
+                    if (rc != -2) return rc;
+                }
+            } else if (kind == InstHookKind::BindToRenderStep) {
+                record_render_step_call(L, /*is_bind=*/true);
+            } else if (kind == InstHookKind::UnbindFromRenderStep) {
+                record_render_step_call(L, /*is_bind=*/false);
+            }
+        }
+    }
+    return orig ? orig(L, data, atom, cachedslot, utag) : 0;
+}
+
+void udata_sig_index(lua_State* L, void* data, int atom, uint16_t* cachedslot, int utag) {
+    const auto orig = (utag >= 0 && utag < rbx_struct::utag_limit)
+                          ? g_udata_hooks[utag].orig_index.load(std::memory_order_acquire)
+                          : nullptr;
+    if (thread_is_executor(L)) {
+        const char* key = nullptr;
+        uint32_t klen = 0;
+        if (tstr_view_at_stack(L, 2, key, klen)) {
+            const int sig_k = classify_sig_key(key, klen);
+            if (sig_k != 0 && orig) {
+                uint16_t local_slot = *cachedslot;
+                orig(L, data, atom, &local_slot, utag);
+                if (g_api.type(L, -1) == LUA_TFUNCTION) {
+                    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegWrapSigIndexFn);
+                    if (g_api.type(L, -1) == LUA_TFUNCTION) {
+                        g_api.insert(L, -2);
+                        g_api.pushboolean(L, sig_k == 2 ? 1 : 0);
+                        g_api.call(L, 2, 1);
+                        return;
+                    }
+                    pop(L, 1);
+                }
+                return;
+            }
+        }
+    }
+    if (orig) {
+        orig(L, data, atom, cachedslot, utag);
+    } else {
+        g_api.pushnil(L);
+    }
+}
+
+int udata_sig_namecall(lua_State* L, void* data, int atom, uint16_t* cachedslot, int utag) {
+    const auto orig = (utag >= 0 && utag < rbx_struct::utag_limit)
+                          ? g_udata_hooks[utag].orig_namecall.load(std::memory_order_acquire)
+                          : nullptr;
+    if (thread_is_executor(L)) {
+        const char* m = nullptr;
+        uint32_t mlen = 0;
+        if (tstr_view_namecall(L, m, mlen)) {
+            const int sig_k = classify_sig_key(m, mlen);
+            if (sig_k != 0 && g_api.gettop(L) >= 2 && g_api.type(L, 2) == LUA_TFUNCTION) {
+                g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegWrapSigConnectFn);
+                if (g_api.type(L, -1) == LUA_TFUNCTION) {
+                    g_api.pushvalue(L, 1);
+                    g_api.pushboolean(L, sig_k == 2 ? 1 : 0);
+                    g_api.pushvalue(L, 2);
+                    g_api.call(L, 3, 1);
+                    return 1;
+                }
+                pop(L, 1);
+            }
+        }
+    }
+    return orig ? orig(L, data, atom, cachedslot, utag) : 0;
+}
+
+void install_udatadirect_wrappers(lua_State* L, int tag,
+                                  UdataDirectAccessFn idx_hook,
+                                  UdataDirectAccessFn newidx_hook,
+                                  UdataDirectNamecallFn nc_hook) {
+    if (!L || tag < 0 || tag >= rbx_struct::utag_limit) return;
+    const uintptr_t g = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_global);
+    if (!g) return;
+    const uintptr_t entry = g + rbx_struct::global_udatadirect +
+                            static_cast<size_t>(tag) * rbx_struct::udatadirect_size;
+
+    if (idx_hook) {
+        auto* slot = reinterpret_cast<UdataDirectAccessFn*>(entry + rbx_struct::udatadirect_index);
+        UdataDirectAccessFn cur = *slot;
+        if (cur && cur != idx_hook) {
+            g_udata_hooks[tag].orig_index.store(cur, std::memory_order_release);
+            *slot = idx_hook;
+        }
+    }
+    if (newidx_hook) {
+        auto* slot = reinterpret_cast<UdataDirectAccessFn*>(entry + rbx_struct::udatadirect_newindex);
+        UdataDirectAccessFn cur = *slot;
+        if (cur && cur != newidx_hook) {
+            g_udata_hooks[tag].orig_newindex.store(cur, std::memory_order_release);
+            *slot = newidx_hook;
+        }
+    }
+    if (nc_hook) {
+        auto* slot = reinterpret_cast<UdataDirectNamecallFn*>(entry + rbx_struct::udatadirect_namecall);
+        UdataDirectNamecallFn cur = *slot;
+        if (cur && cur != nc_hook) {
+            g_udata_hooks[tag].orig_namecall.store(cur, std::memory_order_release);
+            *slot = nc_hook;
+        }
+    }
+}
+
+int c_inst_namecall_hook(lua_State* L) {
+    constexpr int LUA_UPVALUE1 = -10003;
+    if (thread_is_executor(L)) {
+        const char* m = nullptr;
+        uint32_t mlen = 0;
+        if (tstr_view_namecall(L, m, mlen)) {
+            const InstHookKind kind = classify_inst_key(m, mlen);
+            if (kind == InstHookKind::HttpGet || kind == InstHookKind::HttpPost ||
+                kind == InstHookKind::GetObjects) {
+                if (is_stack1_game_instance(L)) {
+                    const char* rk = (kind == InstHookKind::HttpGet)
+                                         ? kRegHttpGetFn
+                                         : ((kind == InstHookKind::HttpPost) ? kRegHttpPostFn : kRegGetObjectsFn);
+                    const int rc = invoke_reg_fn_self_call(L, rk, /*swap_ci_func=*/false);
+                    if (rc != -2) return rc;
+                }
+            } else if (kind == InstHookKind::BindToRenderStep) {
+                record_render_step_call(L, /*is_bind=*/true);
+            } else if (kind == InstHookKind::UnbindFromRenderStep) {
+                record_render_step_call(L, /*is_bind=*/false);
+            }
+        }
+    }
+    const int nargs = g_api.gettop(L);
+    g_api.pushvalue(L, LUA_UPVALUE1);
+    g_api.insert(L, 1);
+    if (g_api.callyieldable) {
+        const int rc = g_api.callyieldable(L, nargs, LUA_MULTRET);
+        if (rc < 0) return -1;
+        return g_api.gettop(L);
+    }
+    g_api.call(L, nargs, LUA_MULTRET);
+    return g_api.gettop(L);
+}
+
+int c_inst_index_hook(lua_State* L) {
+    constexpr int LUA_UPVALUE1 = -10003;
+    InstHookKind wrap_kind = InstHookKind::None;
+    if (thread_is_executor(L)) {
+        const char* key = nullptr;
+        uint32_t klen = 0;
+        if (tstr_view_at_stack(L, 2, key, klen)) {
+            const InstHookKind kind = classify_inst_key(key, klen);
+            if (kind == InstHookKind::HttpGet || kind == InstHookKind::HttpPost ||
+                kind == InstHookKind::GetObjects) {
+                if (is_stack1_game_instance(L)) {
+                    const char* rk = (kind == InstHookKind::HttpGet)
+                                         ? kRegHttpGetFn
+                                         : ((kind == InstHookKind::HttpPost) ? kRegHttpPostFn : kRegGetObjectsFn);
+                    g_api.rawgetfield(L, LUA_REGISTRYINDEX, rk);
+                    if (g_api.type(L, -1) == LUA_TFUNCTION) {
+                        return 1;
+                    }
+                    pop(L, 1);
+                }
+            } else if (kind == InstHookKind::BindToRenderStep ||
+                       kind == InstHookKind::UnbindFromRenderStep) {
+                wrap_kind = kind;
+            }
+        }
+    }
+    if (g_api.type(L, LUA_UPVALUE1) == LUA_TTABLE) {
+        g_api.pushvalue(L, 2);
+        g_api.gettable(L, LUA_UPVALUE1);
+    } else {
+        g_api.pushvalue(L, LUA_UPVALUE1);
+        g_api.insert(L, 1);
+        if (g_api.callyieldable) {
+            const int rc = g_api.callyieldable(L, 2, 1);
+            if (rc < 0) return -1;
+        } else {
+            g_api.call(L, 2, 1);
+        }
+    }
+    if (wrap_kind != InstHookKind::None && g_api.type(L, -1) == LUA_TFUNCTION) {
+        wrap_renderstep_method_on_top(L, wrap_kind == InstHookKind::BindToRenderStep);
+    }
+    return 1;
+}
+
+int c_inst_newindex_hook(lua_State* L) {
+    constexpr int LUA_UPVALUE1 = -10003;
+    if (thread_is_executor(L)) {
+        const char* key = nullptr;
+        uint32_t klen = 0;
+        if (tstr_view_at_stack(L, 2, key, klen) && is_callback_prop(key, klen)) {
+            record_callback_prop(L, 1, 2, 3);
+        }
+    }
+    if (g_api.type(L, LUA_UPVALUE1) == LUA_TTABLE) {
+        g_api.pushvalue(L, 2);
+        g_api.pushvalue(L, 3);
+        g_api.settable(L, LUA_UPVALUE1);
+        return 0;
+    }
+    const int nargs = g_api.gettop(L);
+    g_api.pushvalue(L, LUA_UPVALUE1);
+    g_api.insert(L, 1);
+    if (g_api.callyieldable) {
+        const int rc = g_api.callyieldable(L, nargs, 0);
+        if (rc < 0) return -1;
+        return 0;
+    }
+    g_api.call(L, nargs, 0);
+    return 0;
+}
+
+int c_sig_index_hook(lua_State* L) {
+    constexpr int LUA_UPVALUE1 = -10003;
+    int sig_k = 0;
+    if (thread_is_executor(L)) {
+        const char* key = nullptr;
+        uint32_t klen = 0;
+        if (tstr_view_at_stack(L, 2, key, klen)) {
+            sig_k = classify_sig_key(key, klen);
+        }
+    }
+    if (g_api.type(L, LUA_UPVALUE1) == LUA_TTABLE) {
+        g_api.pushvalue(L, 2);
+        g_api.gettable(L, LUA_UPVALUE1);
+    } else {
+        g_api.pushvalue(L, LUA_UPVALUE1);
+        g_api.insert(L, 1);
+        if (g_api.callyieldable) {
+            const int rc = g_api.callyieldable(L, 2, 1);
+            if (rc < 0) return -1;
+        } else {
+            g_api.call(L, 2, 1);
+        }
+    }
+    if (sig_k != 0 && g_api.type(L, -1) == LUA_TFUNCTION) {
+        g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegWrapSigIndexFn);
+        if (g_api.type(L, -1) == LUA_TFUNCTION) {
+            g_api.insert(L, -2);
+            g_api.pushboolean(L, sig_k == 2 ? 1 : 0);
+            g_api.call(L, 2, 1);
+        } else {
+            pop(L, 1);
+        }
+    }
+    return 1;
+}
+
+int c_sig_namecall_hook(lua_State* L) {
+    constexpr int LUA_UPVALUE1 = -10003;
+    if (thread_is_executor(L)) {
+        const char* m = nullptr;
+        uint32_t mlen = 0;
+        if (tstr_view_namecall(L, m, mlen)) {
+            const int sig_k = classify_sig_key(m, mlen);
+            if (sig_k != 0 && g_api.gettop(L) >= 2 && g_api.type(L, 2) == LUA_TFUNCTION) {
+                g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegWrapSigConnectFn);
+                if (g_api.type(L, -1) == LUA_TFUNCTION) {
+                    g_api.pushvalue(L, 1);
+                    g_api.pushboolean(L, sig_k == 2 ? 1 : 0);
+                    g_api.pushvalue(L, 2);
+                    g_api.call(L, 3, 1);
+                    return 1;
+                }
+                pop(L, 1);
+            }
+        }
+    }
+    const int nargs = g_api.gettop(L);
+    g_api.pushvalue(L, LUA_UPVALUE1);
+    g_api.insert(L, 1);
+    if (g_api.callyieldable) {
+        const int rc = g_api.callyieldable(L, nargs, LUA_MULTRET);
+        if (rc < 0) return -1;
+        return g_api.gettop(L);
+    }
+    g_api.call(L, nargs, LUA_MULTRET);
+    return g_api.gettop(L);
+}
+
+void install_metatable_c_hook(lua_State* L, int mt_idx, const char* field,
+                               lua_CFunction hook_fn, const char* debug_name) {
+    const int abs_mt = (mt_idx < 0 && mt_idx > LUA_REGISTRYINDEX)
+                           ? (g_api.gettop(L) + mt_idx + 1)
+                           : mt_idx;
+    g_api.rawgetfield(L, abs_mt, field);
+    if (g_api.type(L, -1) == LUA_TNIL) {
+        pop(L, 1);
+        return;
+    }
+    if (g_api.iscfunction(L, -1) && g_api.tocfunction(L, -1) == hook_fn) {
+        pop(L, 1);
+        return;
+    }
+    g_api.pushcclosurek(L, hook_fn, debug_name, 1, c_yield_cont);
+    mark_executor_closure(L, -1);
+    g_api.rawsetfield(L, abs_mt, field);
+}
+
+int l_install_instance_c_hooks(lua_State* L) {
+    if (g_api.gettop(L) < 1 || g_api.type(L, 1) != LUA_TUSERDATA) return 0;
+    if (g_api.gettop(L) >= 2 && g_api.type(L, 2) == LUA_TFUNCTION) {
+        g_api.pushvalue(L, 2);
+        g_api.rawsetfield(L, LUA_REGISTRYINDEX, kRegHttpGetFn);
+    }
+    if (g_api.gettop(L) >= 3 && g_api.type(L, 3) == LUA_TFUNCTION) {
+        g_api.pushvalue(L, 3);
+        g_api.rawsetfield(L, LUA_REGISTRYINDEX, kRegHttpPostFn);
+    }
+    if (g_api.gettop(L) >= 4 && g_api.type(L, 4) == LUA_TFUNCTION) {
+        g_api.pushvalue(L, 4);
+        g_api.rawsetfield(L, LUA_REGISTRYINDEX, kRegGetObjectsFn);
+    }
+
+    if (g_api.userdatatag) {
+        install_udatadirect_wrappers(L, g_api.userdatatag(L, 1),
+                                     udata_inst_index, udata_inst_newindex, udata_inst_namecall);
+    }
+
+    if (g_api.getmetatable(L, 1)) {
+        if (g_api.type(L, -1) == LUA_TTABLE) {
+            const int was_ro = g_api.getreadonly ? g_api.getreadonly(L, -1) : 0;
+            g_api.setreadonly(L, -1, 0);
+            install_metatable_c_hook(L, -1, "__namecall", c_inst_namecall_hook, "__namecall");
+            install_metatable_c_hook(L, -1, "__index", c_inst_index_hook, "__index");
+            install_metatable_c_hook(L, -1, "__newindex", c_inst_newindex_hook, "__newindex");
+            if (was_ro) g_api.setreadonly(L, -1, 1);
+        }
+        pop(L, 1);
+    }
+    return 0;
+}
+
+int l_install_signal_c_hooks(lua_State* L) {
+    if (g_api.gettop(L) < 3 || g_api.type(L, 1) != LUA_TUSERDATA) return 0;
+    if (g_api.type(L, 2) == LUA_TFUNCTION) {
+        g_api.pushvalue(L, 2);
+        g_api.rawsetfield(L, LUA_REGISTRYINDEX, kRegWrapSigConnectFn);
+    }
+    if (g_api.type(L, 3) == LUA_TFUNCTION) {
+        g_api.pushvalue(L, 3);
+        g_api.rawsetfield(L, LUA_REGISTRYINDEX, kRegWrapSigIndexFn);
+    }
+
+    if (g_api.userdatatag) {
+        install_udatadirect_wrappers(L, g_api.userdatatag(L, 1),
+                                     udata_sig_index, nullptr, udata_sig_namecall);
+    }
+
+    if (g_api.getmetatable(L, 1)) {
+        if (g_api.type(L, -1) == LUA_TTABLE) {
+            const int was_ro = g_api.getreadonly ? g_api.getreadonly(L, -1) : 0;
+            g_api.setreadonly(L, -1, 0);
+            install_metatable_c_hook(L, -1, "__index", c_sig_index_hook, "__index");
+            install_metatable_c_hook(L, -1, "__namecall", c_sig_namecall_hook, "__namecall");
+            if (was_ro) g_api.setreadonly(L, -1, 1);
+        }
+        pop(L, 1);
+    }
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Debug Library (upvalues, constants, protos, stack)
 // ---------------------------------------------------------------------------
@@ -1297,6 +1966,7 @@ void collect_gc_objects(lua_State* L, uint32_t tt_mask, std::vector<std::pair<vo
     if (!g_api.visitgco) return;
     GcVisitContext ctx;
     ctx.tt_mask = tt_mask;
+    ctx.items.reserve(4096);
     const uintptr_t g = *reinterpret_cast<const uintptr_t*>(
         reinterpret_cast<uintptr_t>(L) + rbx_struct::state_global);
     if (g) {
@@ -1737,6 +2407,7 @@ int l_getinstances(lua_State* L) {
     std::vector<std::pair<void*, uint8_t>> objs;
     collect_gc_objects(L, (1u << LUA_TUSERDATA), objs);
     std::unordered_set<void*> seen;
+    seen.reserve(1024);
     int idx = 1;
     for (const auto& [obj, tt] : objs) {
         push_gc_object(L, obj, tt);
@@ -1854,58 +2525,122 @@ NSURL* normalize_http_url(NSString* ns_url) {
     return [NSURL URLWithString:ns_url];
 }
 
+NSMutableURLRequest* build_http_request(const std::string& url_str,
+                                          const std::string& method,
+                                          const std::vector<std::pair<std::string, std::string>>& req_headers,
+                                          const std::string& req_body,
+                                          std::string& err_out) {
+    NSString* ns_url = [NSString stringWithUTF8String:url_str.c_str()];
+    NSURL* url = normalize_http_url(ns_url);
+    if (!url) {
+        err_out = "Invalid URL";
+        return nil;
+    }
+
+    NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:url
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:60.0];
+    NSString* ns_method = [NSString stringWithUTF8String:(method.empty() ? "GET" : method.c_str())];
+    req.HTTPMethod = ns_method;
+
+    bool has_ua = false;
+    for (const auto& kv : req_headers) {
+        NSString* k = [NSString stringWithUTF8String:kv.first.c_str()];
+        NSString* v = [NSString stringWithUTF8String:kv.second.c_str()];
+        if (k && v) {
+            [req setValue:v forHTTPHeaderField:k];
+            if ([[k lowercaseString] isEqualToString:@"user-agent"]) has_ua = true;
+        }
+    }
+    if (!has_ua) {
+        [req setValue:@"Alterror/1.0 (iOS)" forHTTPHeaderField:@"User-Agent"];
+    }
+    const std::string& hwid = get_hwid_string();
+    NSString* ns_hwid = [NSString stringWithUTF8String:hwid.c_str()];
+    if (ns_hwid) {
+        [req setValue:ns_hwid forHTTPHeaderField:@"Alterror-Fingerprint"];
+    }
+
+    if (!req_body.empty()) {
+        req.HTTPBody = [NSData dataWithBytes:req_body.data() length:req_body.size()];
+    }
+    return req;
+}
+
+void parse_http_response(NSData* resp_data, NSURLResponse* resp_obj, NSError* resp_err, HttpResult& res) {
+    if (resp_err) {
+        res.error = resp_err.localizedDescription ? [resp_err.localizedDescription UTF8String] : "HTTP error";
+        return;
+    }
+    if ([resp_obj isKindOfClass:[NSHTTPURLResponse class]]) {
+        NSHTTPURLResponse* http = (NSHTTPURLResponse*)resp_obj;
+        res.status_code = static_cast<int>(http.statusCode);
+        res.ok = (res.status_code >= 200 && res.status_code < 400);
+        NSString* msg = [NSHTTPURLResponse localizedStringForStatusCode:http.statusCode];
+        res.status_msg = msg ? [msg UTF8String] : "";
+        for (NSString* key in http.allHeaderFields) {
+            id val = http.allHeaderFields[key];
+            if ([key isKindOfClass:[NSString class]] && [val isKindOfClass:[NSString class]]) {
+                res.headers.emplace_back([key UTF8String], [val UTF8String]);
+            }
+        }
+    } else {
+        res.ok = (resp_data != nil);
+        res.status_code = res.ok ? 200 : 0;
+    }
+    if (resp_data && resp_data.length > 0) {
+        res.body.assign(static_cast<const char*>(resp_data.bytes), resp_data.length);
+    }
+}
+
+void push_http_result_table(lua_State* L, const HttpResult& res) {
+    g_api.createtable(L, 0, 5);
+    g_api.pushboolean(L, res.ok ? 1 : 0);
+    g_api.setfield(L, -2, "Success");
+
+    g_api.pushinteger(L, res.status_code);
+    g_api.setfield(L, -2, "StatusCode");
+
+    push_std_string(L, res.status_msg);
+    g_api.setfield(L, -2, "StatusMessage");
+
+    push_std_string(L, res.body);
+    g_api.setfield(L, -2, "Body");
+
+    g_api.createtable(L, 0, static_cast<int>(res.headers.size()));
+    for (const auto& kv : res.headers) {
+        push_std_string(L, kv.second);
+        g_api.setfield(L, -2, kv.first.c_str());
+    }
+    g_api.setfield(L, -2, "Headers");
+}
+
+void log_http_failure(const char* kind, const std::string& url, const HttpResult& res) {
+    if ((!res.ok || !res.error.empty()) && g_api.stdout_printf) {
+        g_api.stdout_printf(3, "[Alterror] %s failed (%s): status=%d err=%s",
+                            kind, url.c_str(), res.status_code,
+                            res.error.empty() ? res.status_msg.c_str() : res.error.c_str());
+    }
+}
+
 HttpResult perform_http(const std::string& url_str,
                         const std::string& method,
                         const std::vector<std::pair<std::string, std::string>>& req_headers,
                         const std::string& req_body) {
     HttpResult res;
     @autoreleasepool {
-        NSString* ns_url = [NSString stringWithUTF8String:url_str.c_str()];
-        NSURL* url = normalize_http_url(ns_url);
-        if (!url) {
-            res.error = "Invalid URL";
-            return res;
-        }
-
-        NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:url
-                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                       timeoutInterval:60.0];
-        NSString* ns_method = [NSString stringWithUTF8String:(method.empty() ? "GET" : method.c_str())];
-        req.HTTPMethod = ns_method;
-
-        bool has_ua = false;
-        for (const auto& kv : req_headers) {
-            NSString* k = [NSString stringWithUTF8String:kv.first.c_str()];
-            NSString* v = [NSString stringWithUTF8String:kv.second.c_str()];
-            if (k && v) {
-                [req setValue:v forHTTPHeaderField:k];
-                if ([[k lowercaseString] isEqualToString:@"user-agent"]) has_ua = true;
-            }
-        }
-        if (!has_ua) {
-            [req setValue:@"Alterror/1.0 (iOS)" forHTTPHeaderField:@"User-Agent"];
-        }
-        const std::string& hwid = get_hwid_string();
-        NSString* ns_hwid = [NSString stringWithUTF8String:hwid.c_str()];
-        if (ns_hwid) {
-            [req setValue:ns_hwid forHTTPHeaderField:@"Alterror-Fingerprint"];
-        }
-
-        if (!req_body.empty()) {
-            req.HTTPBody = [NSData dataWithBytes:req_body.data() length:req_body.size()];
-        }
+        NSMutableURLRequest* req = build_http_request(url_str, method, req_headers, req_body, res.error);
+        if (!req) return res;
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        __block NSData* resp_data = nil;
-        __block NSURLResponse* resp_obj = nil;
-        __block NSError* resp_err = nil;
+        __block HttpResult async_res;
 
         NSURLSessionDataTask* task = [[NSURLSession sharedSession]
             dataTaskWithRequest:req
               completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
-                  resp_data = data;
-                  resp_obj = response;
-                  resp_err = error;
+                  @autoreleasepool {
+                      parse_http_response(data, response, error, async_res);
+                  }
                   dispatch_semaphore_signal(sem);
               }];
         [task resume];
@@ -1914,32 +2649,171 @@ HttpResult perform_http(const std::string& url_str,
             res.error = "HTTP request timed out";
             return res;
         }
-
-        if (resp_err) {
-            res.error = resp_err.localizedDescription ? [resp_err.localizedDescription UTF8String] : "HTTP error";
-            return res;
-        }
-        if ([resp_obj isKindOfClass:[NSHTTPURLResponse class]]) {
-            NSHTTPURLResponse* http = (NSHTTPURLResponse*)resp_obj;
-            res.status_code = static_cast<int>(http.statusCode);
-            res.ok = (res.status_code >= 200 && res.status_code < 400);
-            NSString* msg = [NSHTTPURLResponse localizedStringForStatusCode:http.statusCode];
-            res.status_msg = msg ? [msg UTF8String] : "";
-            for (NSString* key in http.allHeaderFields) {
-                id val = http.allHeaderFields[key];
-                if ([key isKindOfClass:[NSString class]] && [val isKindOfClass:[NSString class]]) {
-                    res.headers.emplace_back([key UTF8String], [val UTF8String]);
-                }
-            }
-        } else {
-            res.ok = (resp_data != nil);
-            res.status_code = res.ok ? 200 : 0;
-        }
-        if (resp_data && resp_data.length > 0) {
-            res.body.assign(static_cast<const char*>(resp_data.bytes), resp_data.length);
-        }
+        res = std::move(async_res);
     }
     return res;
+}
+
+struct AsyncHttpState {
+    dispatch_semaphore_t sem = nullptr;
+    NSURLSessionDataTask* task = nil;
+    std::atomic<bool> done{false};
+    std::string url;
+    std::string method;
+    HttpResult res;
+    std::chrono::steady_clock::time_point created_at;
+};
+
+std::mutex g_async_http_mtx;
+std::unordered_map<uint64_t, std::shared_ptr<AsyncHttpState>> g_async_http_tasks;
+uint64_t g_next_http_id = 1;
+
+uint64_t start_http_async(const std::string& url_str,
+                          const std::string& method,
+                          const std::vector<std::pair<std::string, std::string>>& req_headers,
+                          const std::string& req_body) {
+    auto st = std::make_shared<AsyncHttpState>();
+    st->url = url_str;
+    st->method = method;
+    st->created_at = std::chrono::steady_clock::now();
+    st->sem = dispatch_semaphore_create(0);
+
+    @autoreleasepool {
+        NSMutableURLRequest* req = build_http_request(url_str, method, req_headers, req_body, st->res.error);
+        if (!req) {
+            st->done.store(true, std::memory_order_release);
+            dispatch_semaphore_signal(st->sem);
+        } else {
+            st->task = [[NSURLSession sharedSession]
+                dataTaskWithRequest:req
+                  completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
+                      @autoreleasepool {
+                          parse_http_response(data, response, error, st->res);
+                      }
+                      st->done.store(true, std::memory_order_release);
+                      dispatch_semaphore_signal(st->sem);
+                  }];
+            [st->task resume];
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(g_async_http_mtx);
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = g_async_http_tasks.begin(); it != g_async_http_tasks.end();) {
+        if (now - it->second->created_at > std::chrono::seconds(90)) {
+            it = g_async_http_tasks.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    const uint64_t id = g_next_http_id++;
+    g_async_http_tasks.emplace(id, std::move(st));
+    return id;
+}
+
+void parse_headers_arg(lua_State* L, int idx, std::vector<std::pair<std::string, std::string>>& headers) {
+    if (g_api.type(L, idx) != LUA_TTABLE) return;
+    g_api.pushnil(L);
+    while (g_api.next(L, idx) != 0) {
+        if (g_api.type(L, -2) == LUA_TSTRING && g_api.type(L, -1) == LUA_TSTRING) {
+            headers.emplace_back(to_std_string(L, -2), to_std_string(L, -1));
+        }
+        pop(L, 1);
+    }
+}
+
+// __alterror_http_start(url, method, headers, body) -> id
+int l_http_start(lua_State* L) {
+    const std::string url = (g_api.type(L, 1) == LUA_TSTRING) ? to_std_string(L, 1) : "";
+    const std::string method = (g_api.gettop(L) >= 2 && g_api.type(L, 2) == LUA_TSTRING)
+                                   ? to_std_string(L, 2)
+                                   : "GET";
+    std::vector<std::pair<std::string, std::string>> headers;
+    if (g_api.gettop(L) >= 3) {
+        parse_headers_arg(L, 3, headers);
+    }
+    const std::string body = (g_api.gettop(L) >= 4 && g_api.type(L, 4) == LUA_TSTRING)
+                                 ? to_std_string(L, 4)
+                                 : "";
+    const uint64_t id = start_http_async(url, method, headers, body);
+    g_api.pushnumber(L, static_cast<double>(id));
+    return 1;
+}
+
+// __alterror_http_poll(id, want_table) -> (done, body_or_table)
+int l_http_poll(lua_State* L) {
+    const uint64_t id = static_cast<uint64_t>(g_api.tonumberx(L, 1, nullptr));
+    const bool want_table = (g_api.gettop(L) >= 2 && g_api.toboolean(L, 2) != 0);
+    std::shared_ptr<AsyncHttpState> st;
+    {
+        std::lock_guard<std::mutex> lk(g_async_http_mtx);
+        auto it = g_async_http_tasks.find(id);
+        if (it == g_async_http_tasks.end()) {
+            g_api.pushboolean(L, 1);
+            if (want_table) {
+                HttpResult empty;
+                empty.error = "Invalid HTTP request handle";
+                push_http_result_table(L, empty);
+            } else {
+                g_api.pushstring(L, "");
+            }
+            return 2;
+        }
+        if (!it->second->done.load(std::memory_order_acquire)) {
+            g_api.pushboolean(L, 0);
+            return 1;
+        }
+        st = std::move(it->second);
+        g_async_http_tasks.erase(it);
+    }
+
+    if (!want_table) {
+        log_http_failure(st->method == "POST" ? "HttpPost" : "HttpGet", st->url, st->res);
+        g_api.pushboolean(L, 1);
+        push_std_string(L, st->res.body);
+    } else {
+        g_api.pushboolean(L, 1);
+        push_http_result_table(L, st->res);
+    }
+    return 2;
+}
+
+// __alterror_http_wait(id, want_table) -> body_or_table
+int l_http_wait(lua_State* L) {
+    const uint64_t id = static_cast<uint64_t>(g_api.tonumberx(L, 1, nullptr));
+    const bool want_table = (g_api.gettop(L) >= 2 && g_api.toboolean(L, 2) != 0);
+    std::shared_ptr<AsyncHttpState> st;
+    {
+        std::lock_guard<std::mutex> lk(g_async_http_mtx);
+        auto it = g_async_http_tasks.find(id);
+        if (it != g_async_http_tasks.end()) {
+            st = it->second;
+            g_async_http_tasks.erase(it);
+        }
+    }
+    if (!st) {
+        if (want_table) {
+            HttpResult empty;
+            empty.error = "Invalid HTTP request handle";
+            push_http_result_table(L, empty);
+        } else {
+            g_api.pushstring(L, "");
+        }
+        return 1;
+    }
+    if (!st->done.load(std::memory_order_acquire)) {
+        if (dispatch_semaphore_wait(st->sem, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) != 0) {
+            if (st->task) [st->task cancel];
+            st->res.error = "HTTP request timed out";
+        }
+    }
+    if (!want_table) {
+        log_http_failure(st->method == "POST" ? "HttpPost" : "HttpGet", st->url, st->res);
+        push_std_string(L, st->res.body);
+    } else {
+        push_http_result_table(L, st->res);
+    }
+    return 1;
 }
 
 int l_httpget(lua_State* L) {
@@ -1949,11 +2823,7 @@ int l_httpget(lua_State* L) {
     }
     const std::string url = to_std_string(L, 1);
     const HttpResult res = perform_http(url, "GET", {}, {});
-    if ((!res.ok || !res.error.empty()) && g_api.stdout_printf) {
-        g_api.stdout_printf(3, "[Alterror] HttpGet failed (%s): status=%d err=%s",
-                            url.c_str(), res.status_code,
-                            res.error.empty() ? res.status_msg.c_str() : res.error.c_str());
-    }
+    log_http_failure("HttpGet", url, res);
     push_std_string(L, res.body);
     return 1;
 }
@@ -1966,11 +2836,7 @@ int l_httppost(lua_State* L) {
         ctype = to_std_string(L, 3);
     }
     const HttpResult res = perform_http(url, "POST", {{"Content-Type", ctype}}, body);
-    if ((!res.ok || !res.error.empty()) && g_api.stdout_printf) {
-        g_api.stdout_printf(3, "[Alterror] HttpPost failed (%s): status=%d err=%s",
-                            url.c_str(), res.status_code,
-                            res.error.empty() ? res.status_msg.c_str() : res.error.c_str());
-    }
+    log_http_failure("HttpPost", url, res);
     push_std_string(L, res.body);
     return 1;
 }
@@ -1995,38 +2861,11 @@ int l_request(lua_State* L) {
 
     std::vector<std::pair<std::string, std::string>> headers;
     g_api.getfield(L, 1, "Headers");
-    if (g_api.type(L, -1) == LUA_TTABLE) {
-        g_api.pushnil(L);
-        while (g_api.next(L, -2) != 0) {
-            if (g_api.type(L, -2) == LUA_TSTRING && g_api.type(L, -1) == LUA_TSTRING) {
-                headers.emplace_back(to_std_string(L, -2), to_std_string(L, -1));
-            }
-            pop(L, 1);
-        }
-    }
+    parse_headers_arg(L, g_api.gettop(L), headers);
     pop(L, 1);
 
     const HttpResult res = perform_http(url, method, headers, body);
-
-    g_api.createtable(L, 0, 5);
-    g_api.pushboolean(L, res.ok ? 1 : 0);
-    g_api.setfield(L, -2, "Success");
-
-    g_api.pushinteger(L, res.status_code);
-    g_api.setfield(L, -2, "StatusCode");
-
-    push_std_string(L, res.status_msg);
-    g_api.setfield(L, -2, "StatusMessage");
-
-    push_std_string(L, res.body);
-    g_api.setfield(L, -2, "Body");
-
-    g_api.createtable(L, 0, static_cast<int>(res.headers.size()));
-    for (const auto& kv : res.headers) {
-        push_std_string(L, kv.second);
-        g_api.setfield(L, -2, kv.first.c_str());
-    }
-    g_api.setfield(L, -2, "Headers");
+    push_http_result_table(L, res);
     return 1;
 }
 
@@ -2995,15 +3834,6 @@ int l_debug_setinfo(lua_State* L) {
     return 0;
 }
 
-bool thread_is_executor(lua_State* T) noexcept {
-    if (!T) return false;
-    const uintptr_t es = *reinterpret_cast<const uintptr_t*>(
-        reinterpret_cast<uintptr_t>(T) + rbx::offsets::extraspace::lua_state_off);
-    if (!es) return false;
-    const int32_t id = *reinterpret_cast<const int32_t*>(es + rbx::offsets::extraspace::identity);
-    return id >= static_cast<int32_t>(rbx::offsets::identity::executor_level);
-}
-
 int l_isourthread(lua_State* L) {
     lua_State* target = L;
     if (g_api.gettop(L) >= 1 && g_api.type(L, 1) == LUA_TTHREAD) {
@@ -3601,6 +4431,26 @@ bool is_userdata_type(lua_State* L, int idx, const char* expected) {
 
 bool is_rbx_script_signal(lua_State* L, int idx) {
     return is_userdata_type(L, idx, "RBXScriptSignal");
+}
+
+int l_signal_bucket_key(lua_State* L) {
+    if (!is_rbx_script_signal(L, 1)) {
+        g_api.pushnumber(L, 0.0);
+        return 1;
+    }
+    void* ud = g_api.touserdata(L, 1);
+    void* ev = ud ? *reinterpret_cast<void* const*>(ud) : nullptr;
+    if (!ev || (reinterpret_cast<uintptr_t>(ev) & (sizeof(uintptr_t) - 1)) != 0) {
+        g_api.pushnumber(L, 0.0);
+        return 1;
+    }
+    const uintptr_t p0 = *reinterpret_cast<const uintptr_t*>(ev);
+    const uintptr_t p1 = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(ev) + 0x18);
+    const uint64_t h = (static_cast<uint64_t>(p0) * 0x9e3779b97f4a7c15ULL) ^
+                       static_cast<uint64_t>(p1);
+    g_api.pushnumber(L, static_cast<double>(h & ((1ULL << 53) - 1)));
+    return 1;
 }
 
 const void* get_signal_event_descriptor(lua_State* L, int idx) {
@@ -4706,6 +5556,9 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "getnamecallmethod", l_getnamecallmethod);
     register_fn(L_vm, -1, "setnamecallmethod", l_setnamecallmethod);
     register_fn(L_vm, -1, "__alterror_disable_udatadirect", l_disable_udatadirect);
+    register_fn(L_vm, -1, "__alterror_install_instance_hooks", l_install_instance_c_hooks);
+    register_fn(L_vm, -1, "__alterror_install_signal_hooks", l_install_signal_c_hooks);
+    register_fn(L_vm, -1, "__alterror_signal_key", l_signal_bucket_key);
 
     register_fn(L_vm, -1, "getgc", l_getgc);
     register_fn(L_vm, -1, "filtergc", l_filtergc);
@@ -4745,6 +5598,9 @@ void install_executor_env(uintptr_t base, void* L_vm) {
 
     register_fn(L_vm, -1, "__alterror_httpget", l_httpget);
     register_fn(L_vm, -1, "__alterror_httppost", l_httppost);
+    register_fn(L_vm, -1, "__alterror_http_start", l_http_start);
+    register_fn(L_vm, -1, "__alterror_http_poll", l_http_poll);
+    register_fn(L_vm, -1, "__alterror_http_wait", l_http_wait);
     register_fn(L_vm, -1, "request", l_request);
     register_fn(L_vm, -1, "__alterror_ws_connect", l_ws_connect);
     register_fn(L_vm, -1, "__alterror_ws_send", l_ws_send);
@@ -4804,14 +5660,31 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     // Store __alterror_genv in registry
     g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegGenv);
 
-    // Disable Luau 0.750 udatadirect fast-path on Instance userdata so __index/__newindex/__namecall hooks run
-    g_api.rawgetfield(L_vm, LUA_GLOBALSINDEX, "game");
-    if (g_api.type(L_vm, -1) == LUA_TUSERDATA && g_api.userdatatag) {
-        disable_udatadirect_for_tag(L_vm, g_api.userdatatag(L_vm, -1));
-    }
+    // Anchor reusable yield-continuation C closure and fast C hook tables in registry
+    g_api.pushcclosurek(L_vm, c_yield_cont, "__alterror_yield_cont", 0, c_yield_cont);
+    g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegYieldCont);
+
+    g_api.createtable(L_vm, 0, 8);
+    g_api.pushvalue(L_vm, -1);
+    g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegRenderSteps);
+    g_api.rawgetfield(L_vm, LUA_REGISTRYINDEX, kRegGenv);
+    g_api.insert(L_vm, -2);
+    g_api.setfield(L_vm, -2, "__alterror_render_steps");
     pop(L_vm, 1);
 
-    // 4. Run Lua init script to wire up game:HttpGet, Drawing, debug, etc.
+    g_api.createtable(L_vm, 0, 8);
+    g_api.createtable(L_vm, 0, 1);
+    g_api.pushstring(L_vm, "k");
+    g_api.setfield(L_vm, -2, "__mode");
+    g_api.setmetatable(L_vm, -2);
+    g_api.pushvalue(L_vm, -1);
+    g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegCallbacks);
+    g_api.rawgetfield(L_vm, LUA_REGISTRYINDEX, kRegGenv);
+    g_api.insert(L_vm, -2);
+    g_api.setfield(L_vm, -2, "__alterror_callbacks");
+    pop(L_vm, 1);
+
+    // 4. Run Lua init script to install C-backed hooks, async HTTP, Drawing, debug, etc.
     run_init_lua(L_vm);
 
     g_api.settop(L_vm, saved_top);

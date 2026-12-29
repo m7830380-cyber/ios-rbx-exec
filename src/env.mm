@@ -2494,6 +2494,8 @@ int l_getinstances(lua_State* L) {
 // Instances
 // ---------------------------------------------------------------------------
 
+bool is_userdata_type(lua_State* L, int idx, const char* expected);
+
 int l_cloneref(lua_State* L) {
     set_last_api_breadcrumb("cloneref");
     if (g_api.type(L, 1) != LUA_TUSERDATA) {

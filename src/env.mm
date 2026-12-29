@@ -170,6 +170,7 @@ didCompleteWithError:(NSError*)error {
 @end
 
 namespace alterror {
+void set_proto_caps_recursive(void* proto) noexcept;
 namespace {
 
 using lua_State = void;
@@ -4265,7 +4266,6 @@ int l_isourthread(lua_State* L) {
 }
 
 const char* get_descriptor_rtti_name(const void* obj) noexcept;
-void set_proto_caps_recursive(void* proto) noexcept;
 
 bool extract_thread_script(lua_State* L, lua_State* target) {
     if (!target) return false;
@@ -4496,7 +4496,7 @@ int l_load_bytecode_helper(lua_State* L) {
         if (cl) {
             void* root = *reinterpret_cast<void* const*>(
                 reinterpret_cast<uintptr_t>(cl) + rbx_struct::cl_l_p);
-            set_proto_caps_recursive(root);
+            alterror::set_proto_caps_recursive(root);
         }
     }
     if (g_api.gettop(L) >= 4 && is_userdata_type(L, 3, "Instance")) {

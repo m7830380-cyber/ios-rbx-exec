@@ -901,7 +901,7 @@ int l_filtergc(lua_State* L) {
                     const std::string want = lua_tostring(L, -1);
                     const char* fname = (!cl->isC && cl->l.p && cl->l.p->debugname)
                                             ? getstr(cl->l.p->debugname)
-                                            : (cl->isC && cl->c.debugname ? cl->c.debugname : "");
+                                            : (cl->isC && cl->c.debugname ? getstr(cl->c.debugname) : "");
                     if (want != (fname ? fname : "")) match = false;
                 }
                 lua_pop(L, 1);

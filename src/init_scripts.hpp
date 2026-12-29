@@ -1064,12 +1064,10 @@ do
     end
 end
 
--- cache library
-genv.cache = {
-    invalidate = function(obj) end,
-    iscached = function(obj) return typeof(obj) == "Instance" end,
-    replace = function(obj, newObj) end,
-}
+-- cache library (invalidate / iscached / replace registered from C in init_env)
+if type(genv.cache) ~= "table" then
+    genv.cache = {}
+end
 
 -- debug library extensions
 if type(debug) == "table" then

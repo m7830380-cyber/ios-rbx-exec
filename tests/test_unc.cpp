@@ -849,22 +849,63 @@ int l_filtergc(lua_State* L) {
         L->top->tt = tt;
         L->top++;
         bool match = true;
-        if (has_opts && kind == "table") {
-            lua_getfield(L, 2, "KeyValuePairs");
-            if (lua_istable(L, -1)) {
-                lua_pushnil(L);
-                while (lua_next(L, -2) != 0) {
-                    lua_pushvalue(L, -2);
-                    lua_rawget(L, -5);
-                    if (!lua_rawequal(L, -1, -2)) {
-                        match = false;
-                        lua_pop(L, 3);
-                        break;
+        if (kind == "table") {
+            if (has_opts) {
+                lua_getfield(L, 2, "KeyValuePairs");
+                if (lua_istable(L, -1)) {
+                    lua_pushnil(L);
+                    while (lua_next(L, -2) != 0) {
+                        lua_pushvalue(L, -2);
+                        lua_rawget(L, -5);
+                        if (!lua_rawequal(L, -1, -2)) {
+                            match = false;
+                            lua_pop(L, 3);
+                            break;
+                        }
+                        lua_pop(L, 2);
                     }
-                    lua_pop(L, 2);
                 }
+                lua_pop(L, 1);
             }
-            lua_pop(L, 1);
+        } else if (kind == "function") {
+            const Closure* cl = reinterpret_cast<const Closure*>(gco);
+            bool ignore_exec = true;
+            if (has_opts) {
+                lua_getfield(L, 2, "IgnoreExecutor");
+                if (lua_isboolean(L, -1)) {
+                    ignore_exec = (lua_toboolean(L, -1) != 0);
+                }
+                lua_pop(L, 1);
+            }
+            if (ignore_exec) {
+                lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegClosures);
+                bool is_exec = false;
+                if (lua_istable(L, -1)) {
+                    lua_pushvalue(L, -2);
+                    lua_rawget(L, -2);
+                    is_exec = (lua_isboolean(L, -1) && lua_toboolean(L, -1) != 0);
+                    lua_pop(L, 1);
+                }
+                lua_pop(L, 1);
+                if (!is_exec && !cl->isC) {
+                    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegGenv);
+                    const void* genv_ptr = lua_topointer(L, -1);
+                    lua_pop(L, 1);
+                    if (genv_ptr && cl->env == genv_ptr) is_exec = true;
+                }
+                if (is_exec) match = false;
+            }
+            if (has_opts && match) {
+                lua_getfield(L, 2, "Name");
+                if (lua_isstring(L, -1)) {
+                    const std::string want = lua_tostring(L, -1);
+                    const char* fname = (!cl->isC && cl->l.p && cl->l.p->debugname)
+                                            ? getstr(cl->l.p->debugname)
+                                            : (cl->isC && cl->c.debugname ? cl->c.debugname : "");
+                    if (want != (fname ? fname : "")) match = false;
+                }
+                lua_pop(L, 1);
+            }
         }
         if (match) {
             if (return_one) {
@@ -3432,6 +3473,16 @@ int main(int argc, char** argv) {
             local ok2, v2 = coroutine.resume(yco, "pong")
             assert(ok2 and v2 == "resumed:pong" and coroutine.status(yco) == "dead",
                 "YieldEcho resume mismatch: " .. tostring(v2))
+
+            -- filtergc IgnoreExecutor defaults to true
+            local function _exec_unique_marker_fn()
+                return "unique_exec_marker_val_12345"
+            end
+            assert(_exec_unique_marker_fn() == "unique_exec_marker_val_12345")
+            local f_default = filtergc("function", { Name = "_exec_unique_marker_fn" }, true)
+            assert(f_default == nil, "filtergc should ignore executor functions by default")
+            local f_included = filtergc("function", { Name = "_exec_unique_marker_fn", IgnoreExecutor = false }, true)
+            assert(f_included == _exec_unique_marker_fn, "filtergc should include executor functions when IgnoreExecutor=false")
         )LUA";
         g_thread_ids[exec_L] = 8;
         std::string fx_err;

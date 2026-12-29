@@ -183,7 +183,6 @@ constexpr int LUA_MULTRET       = -1;
 constexpr int LUA_TNONE          = -1;
 constexpr int LUA_TNIL           = 0;
 constexpr int LUA_TBOOLEAN       = 1;
-constexpr int LUA_TLIGHTUSERDATA = 2;
 constexpr int LUA_TNUMBER        = 3;
 constexpr int LUA_TVECTOR        = 4;
 constexpr int LUA_TSTRING        = 5;
@@ -230,7 +229,6 @@ namespace rbx_struct {
     constexpr size_t state_namecall   = 0x08;
     constexpr size_t state_global     = 0x18;
     constexpr size_t state_base       = 0x20;
-    constexpr size_t state_stack_last = 0x28;
     constexpr size_t state_ci         = 0x30;
     constexpr size_t state_top        = 0x38;
     constexpr size_t state_stack      = 0x40;
@@ -265,7 +263,6 @@ namespace rbx_struct {
     constexpr size_t cl_c_cont        = 0x20;
     constexpr size_t cl_c_f           = 0x28;
 
-    constexpr size_t table_readonly   = 0x04;
     constexpr size_t table_safeenv    = 0x05;
 
     constexpr size_t proto_maxstacksize = 0x03;
@@ -469,6 +466,7 @@ inline void push_gc_closure(lua_State* L, void* cl) {
 
 inline const uint8_t* stack_tvalue_at(lua_State* L, int idx) {
     const int top_idx = g_api.gettop(L);
+    if (idx < 0) idx = top_idx + idx + 1;
     if (idx < 1 || idx > top_idx) return nullptr;
     const uint8_t* base_tv = *reinterpret_cast<const uint8_t* const*>(
         reinterpret_cast<uintptr_t>(L) + rbx_struct::state_base);
@@ -678,6 +676,7 @@ int l_setthreadidentity(lua_State* L) {
 // ---------------------------------------------------------------------------
 
 int l_loadstring(lua_State* L) {
+    set_last_api_breadcrumb("loadstring");
     if (g_api.type(L, 1) != LUA_TSTRING) {
         g_api.pushnil(L);
         g_api.pushstring(L, "expected string as argument #1");
@@ -846,15 +845,20 @@ void* clone_closure_to_stack(lua_State* L, int idx, const char* c_name) {
     auto* copy = reinterpret_cast<uint8_t*>(g_api.newlclosure(L, nup, env, proto));
     copy[rbx_struct::cl_stacksize] = cl[rbx_struct::cl_stacksize];
     for (uint8_t i = 0; i < nup; ++i) {
-        std::memcpy(copy + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size,
-                    cl + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size,
-                    rbx_struct::tvalue_size);
+        uint8_t* dst = copy + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size;
+        const uint8_t* src = cl + rbx_struct::cl_l_uprefs + static_cast<size_t>(i) * rbx_struct::tvalue_size;
+        std::memcpy(dst, src, rbx_struct::tvalue_size);
+        const int32_t tt = *reinterpret_cast<const int32_t*>(src + rbx_struct::tvalue_tt_off);
+        if (tt >= LUA_TSTRING) {
+            gc_barrier(L, copy, *reinterpret_cast<void* const*>(src));
+        }
     }
     push_gc_closure(L, copy);
     return copy;
 }
 
 int l_clonefunction(lua_State* L) {
+    set_last_api_breadcrumb("clonefunction");
     if (g_api.type(L, 1) != LUA_TFUNCTION) {
         g_api.pushnil(L);
         return 1;
@@ -938,7 +942,10 @@ std::string build_hook_thunk_source(uint8_t nups) {
     return src;
 }
 
+void maybe_disable_udatadirect_for_hooked_cfunc(lua_State* L, lua_CFunction fn);
+
 int l_hookfunction(lua_State* L) {
+    set_last_api_breadcrumb("hookfunction");
     if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.type(L, 2) != LUA_TFUNCTION) {
         g_api.pushnil(L);
         return 1;
@@ -948,6 +955,10 @@ int l_hookfunction(lua_State* L) {
     if (!old_cl || !new_cl) {
         g_api.pushnil(L);
         return 1;
+    }
+    if (old_cl[rbx_struct::cl_isC] != 0) {
+        auto old_fn = *reinterpret_cast<lua_CFunction const*>(old_cl + rbx_struct::cl_c_f);
+        maybe_disable_udatadirect_for_hooked_cfunc(L, old_fn);
     }
 
     // If old_cl was previously redirected via hook registry, clone that previous target; otherwise clone old_cl directly.
@@ -1077,6 +1088,7 @@ int l_hookfunction(lua_State* L) {
 }
 
 int l_restorefunction(lua_State* L) {
+    set_last_api_breadcrumb("restorefunction");
     if (g_api.type(L, 1) != LUA_TFUNCTION) return 0;
     void* target_ptr = const_cast<void*>(g_api.topointer(L, 1));
     if (!target_ptr) return 0;
@@ -1092,15 +1104,20 @@ int l_restorefunction(lua_State* L) {
         pop(L, 2);
         return 0;
     }
-    // Clear saved entry before calling l_hookfunction
-    g_api.pushlightuserdata(L, target_ptr);
-    g_api.pushnil(L);
-    g_api.rawset(L, -4);
     g_api.remove(L, -2); // remove kRegOrigHooks, leaving orig_fn at top
 
     g_api.insert(L, 2);
     g_api.settop(L, 2);
     l_hookfunction(L);
+    pop(L, 1);
+
+    // Clear saved entry after l_hookfunction so restorefunction isn't re-recorded as hooked
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegOrigHooks);
+    if (g_api.type(L, -1) == LUA_TTABLE) {
+        g_api.pushlightuserdata(L, target_ptr);
+        g_api.pushnil(L);
+        g_api.rawset(L, -3);
+    }
     pop(L, 1);
     return 0;
 }
@@ -1386,8 +1403,17 @@ struct UdataHookSlots {
 };
 
 UdataHookSlots g_udata_hooks[rbx_struct::utag_limit];
+std::atomic<int> g_inst_utag{-1};
+std::atomic<int> g_sig_utag{-1};
+
+inline bool is_valid_userspace_ptr(const void* p) noexcept {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    return addr >= 0x100000000ULL && addr < 0x10000000000ULL &&
+           (addr & (sizeof(uintptr_t) - 1)) == 0;
+}
 
 void udata_inst_index(lua_State* L, void* data, int atom, uint16_t* cachedslot, int utag) {
+    set_last_api_breadcrumb("udata_inst_index");
     const auto orig = (utag >= 0 && utag < rbx_struct::utag_limit)
                           ? g_udata_hooks[utag].orig_index.load(std::memory_order_acquire)
                           : nullptr;
@@ -1445,6 +1471,7 @@ void udata_inst_newindex(lua_State* L, void* data, int atom, uint16_t* cachedslo
 }
 
 int udata_inst_namecall(lua_State* L, void* data, int atom, uint16_t* cachedslot, int utag) {
+    set_last_api_breadcrumb("udata_inst_namecall");
     const auto orig = (utag >= 0 && utag < rbx_struct::utag_limit)
                           ? g_udata_hooks[utag].orig_namecall.load(std::memory_order_acquire)
                           : nullptr;
@@ -1473,6 +1500,7 @@ int udata_inst_namecall(lua_State* L, void* data, int atom, uint16_t* cachedslot
 }
 
 void udata_sig_index(lua_State* L, void* data, int atom, uint16_t* cachedslot, int utag) {
+    set_last_api_breadcrumb("udata_sig_index");
     const auto orig = (utag >= 0 && utag < rbx_struct::utag_limit)
                           ? g_udata_hooks[utag].orig_index.load(std::memory_order_acquire)
                           : nullptr;
@@ -1506,6 +1534,7 @@ void udata_sig_index(lua_State* L, void* data, int atom, uint16_t* cachedslot, i
 }
 
 int udata_sig_namecall(lua_State* L, void* data, int atom, uint16_t* cachedslot, int utag) {
+    set_last_api_breadcrumb("udata_sig_namecall");
     const auto orig = (utag >= 0 && utag < rbx_struct::utag_limit)
                           ? g_udata_hooks[utag].orig_namecall.load(std::memory_order_acquire)
                           : nullptr;
@@ -1568,6 +1597,7 @@ void install_udatadirect_wrappers(lua_State* L, int tag,
 }
 
 int c_inst_namecall_hook(lua_State* L) {
+    set_last_api_breadcrumb("c_inst_namecall_hook");
     constexpr int LUA_UPVALUE1 = -10003;
     if (thread_is_executor(L)) {
         const char* m = nullptr;
@@ -1603,6 +1633,7 @@ int c_inst_namecall_hook(lua_State* L) {
 }
 
 int c_inst_index_hook(lua_State* L) {
+    set_last_api_breadcrumb("c_inst_index_hook");
     constexpr int LUA_UPVALUE1 = -10003;
     InstHookKind wrap_kind = InstHookKind::None;
     if (thread_is_executor(L)) {
@@ -1632,13 +1663,14 @@ int c_inst_index_hook(lua_State* L) {
         g_api.pushvalue(L, 2);
         g_api.gettable(L, LUA_UPVALUE1);
     } else {
+        const int nargs = g_api.gettop(L);
         g_api.pushvalue(L, LUA_UPVALUE1);
         g_api.insert(L, 1);
         if (g_api.callyieldable) {
-            const int rc = g_api.callyieldable(L, 2, 1);
+            const int rc = g_api.callyieldable(L, nargs, 1);
             if (rc < 0) return -1;
         } else {
-            g_api.call(L, 2, 1);
+            g_api.call(L, nargs, 1);
         }
     }
     if (wrap_kind != InstHookKind::None && g_api.type(L, -1) == LUA_TFUNCTION) {
@@ -1675,6 +1707,7 @@ int c_inst_newindex_hook(lua_State* L) {
 }
 
 int c_sig_index_hook(lua_State* L) {
+    set_last_api_breadcrumb("c_sig_index_hook");
     constexpr int LUA_UPVALUE1 = -10003;
     int sig_k = 0;
     if (thread_is_executor(L)) {
@@ -1688,13 +1721,14 @@ int c_sig_index_hook(lua_State* L) {
         g_api.pushvalue(L, 2);
         g_api.gettable(L, LUA_UPVALUE1);
     } else {
+        const int nargs = g_api.gettop(L);
         g_api.pushvalue(L, LUA_UPVALUE1);
         g_api.insert(L, 1);
         if (g_api.callyieldable) {
-            const int rc = g_api.callyieldable(L, 2, 1);
+            const int rc = g_api.callyieldable(L, nargs, 1);
             if (rc < 0) return -1;
         } else {
-            g_api.call(L, 2, 1);
+            g_api.call(L, nargs, 1);
         }
     }
     if (sig_k != 0 && g_api.type(L, -1) == LUA_TFUNCTION) {
@@ -1742,6 +1776,17 @@ int c_sig_namecall_hook(lua_State* L) {
     return g_api.gettop(L);
 }
 
+void maybe_disable_udatadirect_for_hooked_cfunc(lua_State* L, lua_CFunction fn) {
+    if (!fn) return;
+    if (fn == c_inst_index_hook || fn == c_inst_newindex_hook || fn == c_inst_namecall_hook) {
+        const int tag = g_inst_utag.load(std::memory_order_acquire);
+        if (tag >= 0) disable_udatadirect_for_tag(L, tag);
+    } else if (fn == c_sig_index_hook || fn == c_sig_namecall_hook) {
+        const int tag = g_sig_utag.load(std::memory_order_acquire);
+        if (tag >= 0) disable_udatadirect_for_tag(L, tag);
+    }
+}
+
 void install_metatable_c_hook(lua_State* L, int mt_idx, const char* field,
                                lua_CFunction hook_fn, const char* debug_name) {
     const int abs_mt = (mt_idx < 0 && mt_idx > LUA_REGISTRYINDEX)
@@ -1777,7 +1822,9 @@ int l_install_instance_c_hooks(lua_State* L) {
     }
 
     if (g_api.userdatatag) {
-        install_udatadirect_wrappers(L, g_api.userdatatag(L, 1),
+        const int utag = g_api.userdatatag(L, 1);
+        g_inst_utag.store(utag, std::memory_order_release);
+        install_udatadirect_wrappers(L, utag,
                                      udata_inst_index, udata_inst_newindex, udata_inst_namecall);
     }
 
@@ -1807,7 +1854,9 @@ int l_install_signal_c_hooks(lua_State* L) {
     }
 
     if (g_api.userdatatag) {
-        install_udatadirect_wrappers(L, g_api.userdatatag(L, 1),
+        const int utag = g_api.userdatatag(L, 1);
+        g_sig_utag.store(utag, std::memory_order_release);
+        install_udatadirect_wrappers(L, utag,
                                      udata_sig_index, nullptr, udata_sig_namecall);
     }
 
@@ -2056,7 +2105,7 @@ int l_debug_getprotos(lua_State* L) {
 }
 
 uintptr_t find_ci_at_level(lua_State* L, int level) {
-    if (level < 0) return 0;
+    if (level < 0 || level > 10000) return 0;
     const uintptr_t ci = *reinterpret_cast<const uintptr_t*>(
         reinterpret_cast<uintptr_t>(L) + rbx_struct::state_ci);
     const uintptr_t base_ci = *reinterpret_cast<const uintptr_t*>(
@@ -2180,6 +2229,7 @@ int l_getclosureenv(lua_State* L) {
 }
 
 int l_getgc(lua_State* L) {
+    set_last_api_breadcrumb("getgc");
     const bool include_tables = (g_api.gettop(L) >= 1 && g_api.toboolean(L, 1) != 0);
     uint32_t mask = (1u << LUA_TFUNCTION);
     if (include_tables) mask |= (1u << LUA_TTABLE);
@@ -2196,6 +2246,7 @@ int l_getgc(lua_State* L) {
 }
 
 int l_filtergc(lua_State* L) {
+    set_last_api_breadcrumb("filtergc");
     const std::string kind = to_std_string(L, 1);
     const bool has_opts = (g_api.gettop(L) >= 2 && g_api.type(L, 2) == LUA_TTABLE);
     const bool return_one = (g_api.gettop(L) >= 3 && g_api.toboolean(L, 3) != 0);
@@ -2391,6 +2442,7 @@ int l_filtergc(lua_State* L) {
 }
 
 int l_getinstances(lua_State* L) {
+    set_last_api_breadcrumb("getinstances");
     // Use game's metatable as the canonical Instance metatable
     const void* inst_mt = nullptr;
     g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegRenv);
@@ -2443,6 +2495,7 @@ int l_getinstances(lua_State* L) {
 // ---------------------------------------------------------------------------
 
 int l_cloneref(lua_State* L) {
+    set_last_api_breadcrumb("cloneref");
     if (g_api.type(L, 1) != LUA_TUSERDATA) {
         g_api.pushvalue(L, 1);
         return 1;
@@ -2452,6 +2505,7 @@ int l_cloneref(lua_State* L) {
         g_api.pushvalue(L, 1);
         return 1;
     }
+    const bool is_inst = is_userdata_type(L, 1, "Instance");
     const uint8_t* udata_hdr = reinterpret_cast<const uint8_t*>(udata) - 0x10;
     const uint8_t tag = udata_hdr[3];
     const uint32_t len = *reinterpret_cast<const uint32_t*>(udata_hdr + 4);
@@ -2459,9 +2513,9 @@ int l_cloneref(lua_State* L) {
 
     void* clone = g_api.newuserdatatagged(L, copy_len, tag);
     std::memcpy(clone, udata, copy_len);
-    if (copy_len == 16) {
+    if (is_inst && copy_len == 16) {
         void* ctrl = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(udata) + 8);
-        if (ctrl) {
+        if (is_valid_userspace_ptr(ctrl)) {
             __atomic_fetch_add(reinterpret_cast<long*>(reinterpret_cast<uintptr_t>(ctrl) + 8), 1, __ATOMIC_RELAXED);
         }
     }
@@ -2620,10 +2674,19 @@ void push_http_result_table(lua_State* L, const HttpResult& res) {
 }
 
 void log_http_failure(const char* kind, const std::string& url, const HttpResult& res) {
-    if ((!res.ok || !res.error.empty()) && g_api.stdout_printf) {
-        g_api.stdout_printf(3, "[Alterror] %s failed (%s): status=%d err=%s",
-                            kind, url.c_str(), res.status_code,
-                            res.error.empty() ? res.status_msg.c_str() : res.error.c_str());
+    if (!res.ok || !res.error.empty()) {
+        char buf[512];
+        const int n = std::snprintf(buf, sizeof(buf), "[Alterror] %s failed (%s): status=%d err=%s",
+                                    kind, url.c_str(), res.status_code,
+                                    res.error.empty() ? res.status_msg.c_str() : res.error.c_str());
+        if (n > 0) {
+            record_live_log(buf, static_cast<size_t>(std::min<int>(n, sizeof(buf) - 1)));
+        }
+        if (g_api.stdout_printf) {
+            g_api.stdout_printf(3, "[Alterror] %s failed (%s): status=%d err=%s",
+                                kind, url.c_str(), res.status_code,
+                                res.error.empty() ? res.status_msg.c_str() : res.error.c_str());
+        }
     }
 }
 
@@ -3661,23 +3724,30 @@ int l_messagebox(lua_State* L) {
 
 int l_rconsoleprint(lua_State* L) {
     const std::string s = to_std_string(L, 1);
+    record_live_log(s.data(), s.size());
     if (g_api.stdout_printf) g_api.stdout_printf(1, "%s", s.c_str());
     return 0;
 }
 
 int l_rconsolewarn(lua_State* L) {
     const std::string s = to_std_string(L, 1);
+    record_live_log(s.data(), s.size());
     if (g_api.stdout_printf) g_api.stdout_printf(2, "%s", s.c_str());
     return 0;
 }
 
 int l_rconsoleerr(lua_State* L) {
     const std::string s = to_std_string(L, 1);
+    record_live_log(s.data(), s.size());
     if (g_api.stdout_printf) g_api.stdout_printf(3, "%s", s.c_str());
     return 0;
 }
 
-int l_noop(lua_State*) {
+int l_log_line(lua_State* L) {
+    const std::string s = to_std_string(L, 1);
+    if (!s.empty()) {
+        record_live_log(s.data(), s.size());
+    }
     return 0;
 }
 
@@ -4438,13 +4508,24 @@ bool is_rbx_script_signal(lua_State* L, int idx) {
 }
 
 int l_signal_bucket_key(lua_State* L) {
+    set_last_api_breadcrumb("signal_bucket_key");
     if (!is_rbx_script_signal(L, 1)) {
         g_api.pushnumber(L, 0.0);
         return 1;
     }
     void* ud = g_api.touserdata(L, 1);
-    void* ev = ud ? *reinterpret_cast<void* const*>(ud) : nullptr;
-    if (!ev || (reinterpret_cast<uintptr_t>(ev) & (sizeof(uintptr_t) - 1)) != 0) {
+    if (!ud) {
+        g_api.pushnumber(L, 0.0);
+        return 1;
+    }
+    const uint8_t* udata_hdr = reinterpret_cast<const uint8_t*>(ud) - 0x10;
+    const uint32_t ulen = *reinterpret_cast<const uint32_t*>(udata_hdr + 4);
+    if (ulen < sizeof(void*)) {
+        g_api.pushnumber(L, 0.0);
+        return 1;
+    }
+    void* ev = *reinterpret_cast<void* const*>(ud);
+    if (!is_valid_userspace_ptr(ev)) {
         g_api.pushnumber(L, 0.0);
         return 1;
     }
@@ -5563,6 +5644,7 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "__alterror_install_instance_hooks", l_install_instance_c_hooks);
     register_fn(L_vm, -1, "__alterror_install_signal_hooks", l_install_signal_c_hooks);
     register_fn(L_vm, -1, "__alterror_signal_key", l_signal_bucket_key);
+    register_fn(L_vm, -1, "__alterror_log_line", l_log_line);
 
     register_fn(L_vm, -1, "getgc", l_getgc);
     register_fn(L_vm, -1, "filtergc", l_filtergc);

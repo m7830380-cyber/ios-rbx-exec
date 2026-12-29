@@ -1011,6 +1011,25 @@ do
         end
     end
 
+    if type(__alterror_log_line) == "function" then
+        pcall(function()
+            local ls = game:GetService("LogService")
+            local sig = ls and ls.MessageOut
+            if sig then
+                local cb = function(msg)
+                    if type(msg) == "string" and #msg > 0 then
+                        __alterror_log_line(msg)
+                    end
+                end
+                if type(cached_connect) == "function" then
+                    cached_connect(sig, cb)
+                else
+                    sig:Connect(cb)
+                end
+            end
+        end)
+    end
+
     genv.getconnections = function(sig)
         local b = get_bucket(sig, false)
         if not b then return {} end

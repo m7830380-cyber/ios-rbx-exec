@@ -634,13 +634,17 @@ int l_restorefunction(lua_State* L) {
     lua_pushlightuserdata(L, target_ptr);
     lua_rawget(L, -2);
     if (!lua_isfunction(L, -1)) { lua_pop(L, 2); return 0; }
-    lua_pushlightuserdata(L, target_ptr);
-    lua_pushnil(L);
-    lua_rawset(L, -4);
     lua_remove(L, -2);
     lua_insert(L, 2);
     lua_settop(L, 2);
     l_hookfunction(L);
+    lua_pop(L, 1);
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegOrigHooks);
+    if (lua_istable(L, -1)) {
+        lua_pushlightuserdata(L, target_ptr);
+        lua_pushnil(L);
+        lua_rawset(L, -3);
+    }
     lua_pop(L, 1);
     return 0;
 }
@@ -3258,6 +3262,15 @@ int main(int argc, char** argv) {
 
             local objs = getobjects("rbxassetid://12345")
             assert(type(objs) == "table" and #objs == 1 and typeof(objs[1]) == "Instance", "getobjects failed")
+
+            local function rf_probe(n) return n + 1 end
+            assert(not isfunctionhooked(rf_probe), "unexpected hooked before hookfunction")
+            hookfunction(rf_probe, function(n) return n + 10 end)
+            assert(isfunctionhooked(rf_probe), "expected isfunctionhooked true")
+            assert(rf_probe(2) == 12, "hooked rf_probe wrong value")
+            restorefunction(rf_probe)
+            assert(not isfunctionhooked(rf_probe), "restorefunction left isfunctionhooked true")
+            assert(rf_probe(2) == 3, "restored rf_probe wrong value")
 
             queueonteleport("print(1)")
             clearteleportqueue()

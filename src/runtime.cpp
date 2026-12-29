@@ -9,10 +9,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <dirent.h>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mutex>
@@ -22,10 +26,15 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/ucontext.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_set>
 #include <vector>
+
+#if defined(__APPLE__) && defined(__arm64__)
+#include <mach/arm/thread_status.h>
+#endif
 
 namespace alterror {
 namespace {
@@ -63,6 +72,8 @@ struct alignas(16) ScriptContextResult {
 static_assert(sizeof(ScriptContextResult) == 64);
 
 std::atomic<uintptr_t> g_base{0};
+std::atomic<uintptr_t> g_alterror_base{0};
+std::atomic<const char*> g_last_api_breadcrumb{"none"};
 std::atomic<bool>      g_attached{false};
 std::atomic<void*>     g_hooked_job{nullptr};
 std::atomic<void*>     g_active_sc{nullptr};
@@ -79,6 +90,15 @@ std::atomic<uint64_t>  g_executed_count{0};
 std::atomic<int>       g_last_defer_rc{-999};
 std::atomic<size_t>    g_last_len{0};
 std::string            g_last_chunk;
+char                   g_last_chunk_cstr[128]{"none"};
+char                   g_live_log_path[1024]{};
+char                   g_prev_log_path[1024]{};
+char                   g_crash_log_path[1024]{};
+int                    g_live_log_fd = -1;
+std::mutex             g_live_log_mtx;
+std::atomic_flag       g_crash_handling = ATOMIC_FLAG_INIT;
+bool                   g_prev_crash_exists = false;
+NSUncaughtExceptionHandler* g_prev_objc_handler = nullptr;
 whsj_step_fn           g_orig_whsj_step = nullptr;
 uintptr_t              g_custom_vtable[16]{};
 std::once_flag         g_vtable_init_once;
@@ -106,7 +126,263 @@ bool ts_is_ready(uintptr_t base) noexcept {
     return (*guard & 1u) != 0;
 }
 
+void write_all_raw(int fd, const char* data, size_t len) noexcept {
+    if (fd < 0 || !data || len == 0) return;
+    size_t off = 0;
+    while (off < len) {
+        const ssize_t n = ::write(fd, data + off, len - off);
+        if (n <= 0) break;
+        off += static_cast<size_t>(n);
+    }
+}
+
+void write_str_raw(int fd, const char* s) noexcept {
+    if (!s) return;
+    size_t n = 0;
+    while (s[n] != '\0') ++n;
+    write_all_raw(fd, s, n);
+}
+
+void write_u64_hex_raw(int fd, uint64_t val) noexcept {
+    static constexpr char kHex[] = "0123456789abcdef";
+    char buf[18];
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (int i = 0; i < 16; ++i) {
+        buf[2 + i] = kHex[(val >> ((15 - i) * 4)) & 0xfu];
+    }
+    write_all_raw(fd, buf, sizeof(buf));
+}
+
+void write_u64_dec_raw(int fd, uint64_t val) noexcept {
+    char buf[24];
+    int i = 23;
+    if (val == 0) {
+        write_all_raw(fd, "0", 1);
+        return;
+    }
+    while (val > 0 && i >= 0) {
+        buf[i--] = static_cast<char>('0' + (val % 10));
+        val /= 10;
+    }
+    write_all_raw(fd, buf + i + 1, static_cast<size_t>(23 - i));
+}
+
+const char* sig_name_raw(int sig) noexcept {
+    switch (sig) {
+        case SIGSEGV: return "SIGSEGV";
+        case SIGBUS:  return "SIGBUS";
+        case SIGABRT: return "SIGABRT";
+        case SIGILL:  return "SIGILL";
+        case SIGTRAP: return "SIGTRAP";
+        case SIGFPE:  return "SIGFPE";
+        default:      return "UNKNOWN";
+    }
+}
+
+void write_addr_with_offsets_raw(int fd, const char* label, uintptr_t addr,
+                                 uintptr_t rbx_base, uintptr_t alt_base) noexcept {
+    write_str_raw(fd, label);
+    write_u64_hex_raw(fd, addr);
+    if (rbx_base && addr >= rbx_base && addr - rbx_base < 0x10000000ULL) {
+        write_str_raw(fd, " (RobloxLib+");
+        write_u64_hex_raw(fd, addr - rbx_base);
+        write_str_raw(fd, ")");
+    } else if (alt_base && addr >= alt_base && addr - alt_base < 0x2000000ULL) {
+        write_str_raw(fd, " (libalterror+");
+        write_u64_hex_raw(fd, addr - alt_base);
+        write_str_raw(fd, ")");
+    }
+    write_str_raw(fd, "\n");
+}
+
+void crash_signal_handler(int sig, siginfo_t* info, void* uctx) {
+    if (g_crash_handling.test_and_set(std::memory_order_acquire)) {
+        ::raise(sig);
+        return;
+    }
+
+    const uintptr_t rbx_base = g_base.load(std::memory_order_relaxed);
+    const uintptr_t alt_base = g_alterror_base.load(std::memory_order_relaxed);
+    const char* last_api = g_last_api_breadcrumb.load(std::memory_order_relaxed);
+
+    auto emit_report = [&](int fd) {
+        if (fd < 0) return;
+        write_str_raw(fd, "\n=== ALTERROR CRASH REPORT ===\n");
+        write_str_raw(fd, "signal: ");
+        write_str_raw(fd, sig_name_raw(sig));
+        write_str_raw(fd, " (");
+        write_u64_dec_raw(fd, static_cast<uint64_t>(sig));
+        write_str_raw(fd, "), si_code=");
+        write_u64_dec_raw(fd, info ? static_cast<uint64_t>(info->si_code) : 0ULL);
+        write_str_raw(fd, ", fault_addr=");
+        write_u64_hex_raw(fd, info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0ULL);
+        write_str_raw(fd, "\n");
+
+        write_str_raw(fd, "last_api: ");
+        write_str_raw(fd, last_api ? last_api : "null");
+        write_str_raw(fd, ", last_chunk: ");
+        write_str_raw(fd, g_last_chunk_cstr);
+        write_str_raw(fd, ", attached=");
+        write_u64_dec_raw(fd, g_attached.load(std::memory_order_relaxed) ? 1 : 0);
+        write_str_raw(fd, ", steps=");
+        write_u64_dec_raw(fd, g_step_count.load(std::memory_order_relaxed));
+        write_str_raw(fd, ", executed=");
+        write_u64_dec_raw(fd, g_executed_count.load(std::memory_order_relaxed));
+        write_str_raw(fd, "\n");
+
+        write_str_raw(fd, "RobloxLib base: ");
+        write_u64_hex_raw(fd, rbx_base);
+        write_str_raw(fd, " | libalterror base: ");
+        write_u64_hex_raw(fd, alt_base);
+        write_str_raw(fd, "\n");
+
+#if defined(__APPLE__) && defined(__arm64__)
+        if (uctx) {
+            auto* uc = reinterpret_cast<ucontext_t*>(uctx);
+            if (uc->uc_mcontext) {
+                const auto& ss = uc->uc_mcontext->__ss;
+                const uintptr_t pc = static_cast<uintptr_t>(arm_thread_state64_get_pc(ss));
+                const uintptr_t lr = static_cast<uintptr_t>(arm_thread_state64_get_lr(ss));
+                const uintptr_t sp = static_cast<uintptr_t>(arm_thread_state64_get_sp(ss));
+                const uintptr_t fp = static_cast<uintptr_t>(arm_thread_state64_get_fp(ss));
+                write_addr_with_offsets_raw(fd, "pc: ", pc, rbx_base, alt_base);
+                write_addr_with_offsets_raw(fd, "lr: ", lr, rbx_base, alt_base);
+                write_addr_with_offsets_raw(fd, "sp: ", sp, 0, 0);
+                write_addr_with_offsets_raw(fd, "fp: ", fp, 0, 0);
+                for (int r = 0; r < 8; ++r) {
+                    write_str_raw(fd, "x");
+                    write_u64_dec_raw(fd, static_cast<uint64_t>(r));
+                    write_str_raw(fd, "=");
+                    write_u64_hex_raw(fd, ss.__x[r]);
+                    write_str_raw(fd, (r == 3 || r == 7) ? "\n" : " ");
+                }
+            }
+        }
+#else
+        (void)uctx;
+#endif
+
+        void* frames[32]{};
+        const int nframes = ::backtrace(frames, 32);
+        write_str_raw(fd, "backtrace:\n");
+        for (int i = 0; i < nframes; ++i) {
+            write_str_raw(fd, "  #");
+            write_u64_dec_raw(fd, static_cast<uint64_t>(i));
+            write_addr_with_offsets_raw(fd, " ", reinterpret_cast<uintptr_t>(frames[i]), rbx_base, alt_base);
+        }
+        if (nframes > 0) {
+            ::backtrace_symbols_fd(frames, nframes, fd);
+        }
+        write_str_raw(fd, "=== END CRASH REPORT ===\n");
+    };
+
+    if (g_crash_log_path[0] != '\0') {
+        const int cfd = ::open(g_crash_log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (cfd >= 0) {
+            emit_report(cfd);
+            ::fsync(cfd);
+            ::close(cfd);
+        }
+    }
+    if (g_live_log_fd >= 0) {
+        emit_report(g_live_log_fd);
+        ::fsync(g_live_log_fd);
+    }
+
+    ::kill(::getpid(), sig);
+}
+
+void uncaught_objc_exception_handler(NSException* ex) {
+    @autoreleasepool {
+        std::ostringstream oss;
+        oss << "\n=== ALTERROR NSException ===\n"
+            << "name: " << (ex.name ? [ex.name UTF8String] : "?") << "\n"
+            << "reason: " << (ex.reason ? [ex.reason UTF8String] : "?") << "\n"
+            << "last_api: " << (g_last_api_breadcrumb.load(std::memory_order_relaxed) ?: "none") << "\n"
+            << "last_chunk: " << g_last_chunk_cstr << "\n";
+        for (NSString* sym in ex.callStackSymbols) {
+            oss << "  " << [sym UTF8String] << "\n";
+        }
+        oss << "=== END NSException ===\n";
+        const std::string s = oss.str();
+        if (g_crash_log_path[0] != '\0') {
+            const int cfd = ::open(g_crash_log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (cfd >= 0) {
+                write_all_raw(cfd, s.data(), s.size());
+                ::fsync(cfd);
+                ::close(cfd);
+            }
+        }
+        record_live_log(s.data(), s.size());
+    }
+    if (g_prev_objc_handler) {
+        g_prev_objc_handler(ex);
+    }
+}
+
+void init_crash_and_live_logging() {
+    @autoreleasepool {
+        Dl_info dli{};
+        if (::dladdr(reinterpret_cast<const void*>(&start_runtime), &dli) && dli.dli_fbase) {
+            g_alterror_base.store(reinterpret_cast<uintptr_t>(dli.dli_fbase), std::memory_order_release);
+        }
+
+        NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(
+            NSDocumentDirectory, NSUserDomainMask, YES);
+        NSString* docs = (dirs && dirs.count > 0) ? dirs[0] : NSTemporaryDirectory();
+        NSString* ws = [[docs stringByAppendingPathComponent:@"Alterror/workspace"] stringByStandardizingPath];
+        NSFileManager* fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:ws withIntermediateDirectories:YES attributes:nil error:nil];
+
+        NSString* live_p = [ws stringByAppendingPathComponent:@"alterror_live.log"];
+        NSString* prev_p = [ws stringByAppendingPathComponent:@"alterror_prev.log"];
+        NSString* crash_p = [ws stringByAppendingPathComponent:@"alterror_crash.txt"];
+
+        std::snprintf(g_live_log_path, sizeof(g_live_log_path), "%s", [live_p UTF8String]);
+        std::snprintf(g_prev_log_path, sizeof(g_prev_log_path), "%s", [prev_p UTF8String]);
+        std::snprintf(g_crash_log_path, sizeof(g_crash_log_path), "%s", [crash_p UTF8String]);
+
+        struct stat st{};
+        if (::stat(g_live_log_path, &st) == 0 && st.st_size > 0) {
+            ::rename(g_live_log_path, g_prev_log_path);
+        }
+        g_prev_crash_exists = (::stat(g_crash_log_path, &st) == 0 && st.st_size > 0);
+        g_live_log_fd = ::open(g_live_log_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+    }
+
+    struct sigaction sa{};
+    sa.sa_sigaction = &crash_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    static constexpr int kCrashSigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGTRAP, SIGFPE };
+    for (int s : kCrashSigs) {
+        ::sigaction(s, &sa, nullptr);
+    }
+
+    g_prev_objc_handler = NSGetUncaughtExceptionHandler();
+    NSSetUncaughtExceptionHandler(&uncaught_objc_exception_handler);
+}
+
+std::string read_file_to_string(const char* path) {
+    if (!path || path[0] == '\0') return {};
+    const int fd = ::open(path, O_RDONLY);
+    if (fd < 0) return {};
+    std::string out;
+    char buf[4096];
+    ssize_t n = 0;
+    while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
+        out.append(buf, static_cast<size_t>(n));
+        if (out.size() > 1024 * 1024) break;
+    }
+    ::close(fd);
+    return out;
+}
+
 void rbx_log(int level, const char* msg) {
+    if (msg) {
+        record_live_log(msg, std::strlen(msg));
+    }
     os_log_with_type(log_handle(), OS_LOG_TYPE_DEFAULT, "%{public}s", msg);
     const uintptr_t base = g_base.load(std::memory_order_acquire);
     if (ts_is_ready(base)) {
@@ -179,6 +455,7 @@ void load_autoexec_scripts() {
 }
 
 void execute_on_vm(uintptr_t base, lua_State* L_vm, const PendingScript& job) {
+    set_last_api_breadcrumb("execute_on_vm");
     std::string bytecode;
     if (!compile_luau(job.source, bytecode)) {
         std::string msg = "[Alterror] Compile error (" + job.chunk_name + "): " + bytecode;
@@ -316,6 +593,9 @@ int hooked_whsj_step(void* job, void* stats) {
         g_active_sc.store(sc, std::memory_order_release);
         g_last_sc.store(reinterpret_cast<uintptr_t>(sc), std::memory_order_relaxed);
         rbx_log(1, "[Alterror] Hooked active ScriptContext Game VM");
+        if (g_prev_crash_exists) {
+            rbx_log(2, "[Alterror] Previous crash log saved: alterror_crash.txt (run setclipboard(readfile('alterror_crash.txt')))");
+        }
         load_autoexec_scripts();
         const int rc = g_orig_whsj_step ? g_orig_whsj_step(job, stats) : 1;
         install_executor_env(base, L_vm);
@@ -578,6 +858,12 @@ void http_server_loop() {
             } else {
                 send_http_response(client, 400, "application/json", "{\"error\":\"empty body\"}");
             }
+        } else if (head.rfind("GET /log", 0) == 0) {
+            send_http_response(client, 200, "text/plain; charset=utf-8", read_file_to_string(g_live_log_path));
+        } else if (head.rfind("GET /prevlog", 0) == 0) {
+            send_http_response(client, 200, "text/plain; charset=utf-8", read_file_to_string(g_prev_log_path));
+        } else if (head.rfind("GET /crash", 0) == 0) {
+            send_http_response(client, 200, "text/plain; charset=utf-8", read_file_to_string(g_crash_log_path));
         } else if (head.rfind("GET /status", 0) == 0) {
             std::string last_chunk;
             size_t q_pending = 0;
@@ -626,6 +912,7 @@ void http_server_loop() {
 void start_runtime() {
     static std::once_flag started;
     std::call_once(started, []() {
+        init_crash_and_live_logging();
         std::thread(monitor_loop).detach();
         std::thread(http_server_loop).detach();
         start_ui();
@@ -639,6 +926,7 @@ void enqueue_script(std::string source, std::string chunk_name) {
     {
         std::lock_guard<std::mutex> lk(g_queue_mtx);
         g_last_chunk = chunk_copy;
+        std::snprintf(g_last_chunk_cstr, sizeof(g_last_chunk_cstr), "%s", chunk_copy.c_str());
         g_last_len.store(len, std::memory_order_relaxed);
         g_queued_count.fetch_add(1, std::memory_order_relaxed);
         g_script_queue.push_back({std::move(source), std::move(chunk_name)});
@@ -664,6 +952,19 @@ void clear_teleport_queue() {
 
 bool is_attached() {
     return g_attached.load(std::memory_order_acquire);
+}
+
+void record_live_log(const char* text, size_t len) noexcept {
+    if (!text || len == 0 || g_live_log_fd < 0) return;
+    std::lock_guard<std::mutex> lk(g_live_log_mtx);
+    write_all_raw(g_live_log_fd, text, len);
+    if (text[len - 1] != '\n') {
+        write_all_raw(g_live_log_fd, "\n", 1);
+    }
+}
+
+void set_last_api_breadcrumb(const char* name) noexcept {
+    g_last_api_breadcrumb.store(name ? name : "none", std::memory_order_relaxed);
 }
 
 } // namespace alterror

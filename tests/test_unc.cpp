@@ -807,7 +807,8 @@ bool test_gc_visitor(void* ctx_ptr, lua_Page* /*page*/, GCObject* gco) {
 int l_getgc(lua_State* L) {
     const bool inc_tables = (lua_gettop(L) >= 1 && lua_toboolean(L, 1) != 0);
     TestGcCtx ctx;
-    ctx.tt_mask = (1u << LUA_TFUNCTION) | (inc_tables ? (1u << LUA_TTABLE) : 0);
+    ctx.tt_mask = (1u << LUA_TFUNCTION) |
+                  (inc_tables ? ((1u << LUA_TTABLE) | (1u << LUA_TUSERDATA) | (1u << LUA_TBUFFER)) : 0);
     ctx.gcstate = L->global->gcstate;
     ctx.otherwhite = otherwhite(L->global);
     const size_t saved_thresh = L->global->GCthreshold;
@@ -1002,10 +1003,16 @@ int l_debug_getupvalue(lua_State* L) {
 }
 
 int l_debug_setupvalue(lua_State* L) {
+    if (!lua_isfunction(L, 1)) luaL_error(L, "invalid argument #1 to 'setupvalue' (function expected)");
     const int idx = luaL_checkinteger(L, 2);
+    if (idx < 1 || lua_gettop(L) < 3) luaL_error(L, "upvalue index out of range");
     lua_pushvalue(L, 3);
     const char* name = lua_setupvalue(L, 1, idx);
-    lua_pushboolean(L, name != nullptr);
+    if (!name) {
+        lua_pop(L, 1);
+        luaL_error(L, "upvalue index out of range");
+    }
+    lua_pushstring(L, name);
     return 1;
 }
 
@@ -1024,13 +1031,15 @@ bool is_prim_const(int tt) {
 
 int l_debug_getconstant(lua_State* L) {
     if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) {
-        lua_pushnil(L);
-        return 1;
+        luaL_error(L, "Lua function expected");
     }
     const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
     const int idx = luaL_checkinteger(L, 2);
     const Proto* p = cl ? cl->l.p : nullptr;
-    if (!p || idx < 1 || idx > p->sizek || !is_prim_const(p->k[idx - 1].tt)) {
+    if (!p || idx < 1 || idx > p->sizek) {
+        luaL_error(L, "constant index out of range");
+    }
+    if (!is_prim_const(p->k[idx - 1].tt)) {
         lua_pushnil(L);
         return 1;
     }
@@ -1042,8 +1051,10 @@ int l_debug_getconstant(lua_State* L) {
 }
 
 int l_debug_getconstants(lua_State* L) {
+    if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) {
+        luaL_error(L, "Lua function expected");
+    }
     lua_newtable(L);
-    if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) return 1;
     const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
     const Proto* p = cl ? cl->l.p : nullptr;
     if (!p) return 1;
@@ -1060,11 +1071,15 @@ int l_debug_getconstants(lua_State* L) {
 }
 
 int l_debug_setconstant(lua_State* L) {
-    if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) return 0;
+    if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) {
+        luaL_error(L, "Lua function expected");
+    }
     const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
     const int idx = luaL_checkinteger(L, 2);
     Proto* p = cl ? cl->l.p : nullptr;
-    if (!p || idx < 1 || idx > p->sizek || lua_gettop(L) < 3) return 0;
+    if (!p || idx < 1 || idx > p->sizek || lua_gettop(L) < 3) {
+        luaL_error(L, "constant index out of range");
+    }
     const TValue* val = luaA_toobject(L, 3);
     setobj(L, &p->k[idx - 1], val);
     luaC_barrier(L, p, val);
@@ -1074,17 +1089,13 @@ int l_debug_setconstant(lua_State* L) {
 int l_debug_getproto(lua_State* L) {
     const bool active = lua_gettop(L) >= 3 && lua_toboolean(L, 3) != 0;
     if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) {
-        if (active) lua_newtable(L);
-        else lua_pushnil(L);
-        return 1;
+        luaL_error(L, "Lua function expected");
     }
     const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
     const int idx = luaL_checkinteger(L, 2);
     const Proto* p = cl ? cl->l.p : nullptr;
     if (!p || idx < 1 || idx > p->sizep) {
-        if (active) lua_newtable(L);
-        else lua_pushnil(L);
-        return 1;
+        luaL_error(L, "proto index out of range");
     }
     Proto* sub = p->p[idx - 1];
     if (active) {
@@ -1113,8 +1124,10 @@ int l_debug_getproto(lua_State* L) {
 }
 
 int l_debug_getprotos(lua_State* L) {
+    if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) {
+        luaL_error(L, "Lua function expected");
+    }
     lua_newtable(L);
-    if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) return 1;
     const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
     const Proto* p = cl ? cl->l.p : nullptr;
     if (!p) return 1;
@@ -1910,7 +1923,19 @@ int l_load_bytecode_helper(lua_State* L) {
         lua_pushnil(L);
         return 1;
     }
-    apply_env(L);
+    if (lua_gettop(L) >= 4 && lua_isuserdata(L, 3)) {
+        lua_newtable(L);
+        lua_pushvalue(L, 3);
+        lua_setfield(L, -2, "script");
+        lua_newtable(L);
+        lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegRenv);
+        lua_setfield(L, -2, "__index");
+        lua_setmetatable(L, -2);
+        lua_setfenv(L, -2);
+    } else {
+        lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegRenv);
+        lua_setfenv(L, -2);
+    }
     return 1;
 }
 
@@ -2786,6 +2811,7 @@ void install_mock_roblox_env(lua_State* L) {
         local mods = make_instance("Folder", rg); mods.Name = "Modules"
         local common = make_instance("Folder", mods); common.Name = "Common"
         local consts = make_instance("ModuleScript", common); consts.Name = "Constants"
+        local consts_mod = setfenv(function() return {} end, setmetatable({ script = consts }, { __index = _G }))
         local players = make_instance("Players", game)
         local lp = make_instance("Player", players); lp.Name = "LocalPlayer"
         players.LocalPlayer = lp
@@ -2796,6 +2822,7 @@ void install_mock_roblox_env(lua_State* L) {
         local rs = make_instance("RunService", game)
         local render_sig = make_sig()
         local raw_rs = get_raw(rs)
+        raw_rs._loaded_mod_anchor = consts_mod
         raw_rs.RenderStepped = {
             Connect = function(_, fn) return render_sig:Connect(fn) end,
             connect = function(_, fn) return render_sig:Connect(fn) end,
@@ -3483,6 +3510,43 @@ int main(int argc, char** argv) {
             assert(f_default == nil, "filtergc should ignore executor functions by default")
             local f_included = filtergc("function", { Name = "_exec_unique_marker_fn", IgnoreExecutor = false }, true)
             assert(f_included == _exec_unique_marker_fn, "filtergc should include executor functions when IgnoreExecutor=false")
+
+            -- Regression checks for sUNC fixes
+            assert(type(getrenv()._G) == "table" and getrenv()._G ~= getgenv()._G, "getrenv()._G must exist and differ from executor _G")
+
+            local saw_ud = false
+            for _, v in ipairs(getgc(true)) do
+                if type(v) == "userdata" then saw_ud = true; break end
+            end
+            assert(saw_ud, "getgc(true) should return userdata objects")
+
+            assert(not pcall(debug.getconstants, print), "debug.getconstants should error on C closures")
+            local function _p_outer() local function _p_in() return 1 end return _p_in end
+            assert(not pcall(debug.getproto, _p_outer, 99), "debug.getproto should error on out-of-range index")
+            assert(not pcall(debug.setupvalue, _p_outer, 99, 1), "debug.setupvalue should error on out-of-range index")
+
+            local sc_default = getscripts()
+            local saw_anim, saw_core = false, false
+            for _, s in ipairs(sc_default) do
+                if s.Name == "Animate" then saw_anim = true end
+                if s.Name == "Constants" then saw_core = true end
+            end
+            assert(saw_anim and not saw_core, "getscripts() should exclude CoreGui scripts by default")
+            local sc_all = getscripts(true)
+            local saw_core_all = false
+            for _, s in ipairs(sc_all) do
+                if s.Name == "Constants" then saw_core_all = true end
+            end
+            assert(saw_core_all, "getscripts(true) should include CoreGui scripts")
+
+            local unloaded_mod = Instance.new("ModuleScript")
+            local mods = getloadedmodules()
+            local saw_unloaded, saw_loaded = false, false
+            for _, m in ipairs(mods) do
+                if m == unloaded_mod then saw_unloaded = true end
+                if m.Name == "Constants" then saw_loaded = true end
+            end
+            assert(saw_loaded and not saw_unloaded, "getloadedmodules() should exclude unloaded ModuleScripts")
         )LUA";
         g_thread_ids[exec_L] = 8;
         std::string fx_err;

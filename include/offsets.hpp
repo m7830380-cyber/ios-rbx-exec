@@ -45,6 +45,11 @@ namespace reflection {
     inline constexpr size_t    arg_name         = 0x00;      // const RBX::Name* -> const std::string*
     inline constexpr size_t    arg_base_type    = 0x08;      // const TypeDescriptor*
     inline constexpr size_t    arg_obj_type     = 0x10;      // const ClassDescriptor* / ObjectType*
+    inline constexpr uintptr_t type_bool        = 0x147ee78; // Reflection::Type::singleton<bool>()
+    inline constexpr uintptr_t type_int64       = 0x147ef48; // Reflection::Type::singleton<int64_t>()
+    inline constexpr uintptr_t type_int         = 0x147f018; // Reflection::Type::singleton<int>()
+    inline constexpr uintptr_t type_float       = 0x147f0e8; // Reflection::Type::singleton<float>()
+    inline constexpr uintptr_t type_double      = 0x147f1b8; // Reflection::Type::singleton<double>()
     inline constexpr uintptr_t text_end         = 0x5e64000;
     inline constexpr uintptr_t data_const_start = 0x5e64000;
     inline constexpr uintptr_t data_const_end   = 0x646c000;
@@ -87,6 +92,8 @@ namespace extraspace {
     inline constexpr size_t    shared_es_off   = 0x18;      // ExtraSpace + 0x18 -> SharedExtraSpace*
     inline constexpr size_t    shared_sc_off   = 0x28;      // SharedExtraSpace + 0x28 -> ScriptContext*
     inline constexpr size_t    capabilities    = 0x40;      // uint64_t capabilities
+    inline constexpr size_t    script_ptr      = 0x68;      // weak_ptr<BaseScript> ptr
+    inline constexpr size_t    script_ctrl     = 0x70;      // weak_ptr<BaseScript> __shared_weak_count*
     inline constexpr size_t    identity        = 0x78;      // int32_t identity
     inline constexpr size_t    asset_id        = 0x80;      // int64_t assetId
 }
@@ -180,6 +187,8 @@ namespace luau {
     inline constexpr uintptr_t task_spawn      = 0x23f5664; // int task.spawn(lua_State*)
     inline constexpr uintptr_t printidentity   = 0x23e8f7c;
     inline constexpr uintptr_t stdout_printf   = 0x2771e3c; // void RBX::StandardOut::printf(int type, const char* fmt, ...)
+    inline constexpr uintptr_t push_lua_ref    = 0x24a84b4; // void push_lua_ref(const void* lua_ref, lua_State*)
+    inline constexpr uintptr_t push_instance   = 0x23be888; // void pushInstance(lua_State*, const void* shared_ptr_pair)
 }
 
 namespace instance {
@@ -193,8 +202,11 @@ namespace instance {
 
 namespace script_bytecode {
     inline constexpr uint8_t   decode_key             = 203;       // canon_op = (wire_op * 203) & 0xff (227^-1 mod 256)
-    inline constexpr size_t    protected_string_off   = 0x108;     // LocalScript / ModuleScript ProtectedString offset
-    inline constexpr size_t    corescript_ps_off      = 0x160;     // CoreScript ProtectedString offset
+    inline constexpr size_t    protected_string_off   = 0x108;     // ModuleScript ProtectedString offset
+    inline constexpr size_t    localscript_ps_off     = 0x160;     // LocalScript remote/client ProtectedString offset
+    inline constexpr size_t    basescript_ps_off      = 0xa0;      // BaseScript (Script / LocalScript) ProtectedString offset when flag == 1
+    inline constexpr size_t    basescript_ps_flag     = 0xd0;      // BaseScript int32_t == 1
+    inline constexpr size_t    corescript_ps_off      = 0xe8;      // CoreScript ProtectedString offset
     inline constexpr uintptr_t protected_string_view  = 0x2bef988; // BytecodeSpan(const SharedString*) -> {data, size}
     inline constexpr uintptr_t zstd_decompress        = 0x17c4678; // size_t(void* dst, size_t cap, const void* src, size_t sz)
 }
@@ -230,6 +242,8 @@ namespace actor {
     inline constexpr size_t    parallel_running_off = 0x555;     // uint8_t bit 0 = currently desynchronized / parallel
     inline constexpr size_t    vm_actor_vec         = 0x50;      // VmCollectionFacet + 0x50 -> GlobalState* vector
     inline constexpr size_t    vm_actor_guard       = 0x778;     // VmCollectionFacet + 0x778 -> ActorVmStatesGuard mutex
+    inline constexpr size_t    gs_g_ref             = 0x238;     // GlobalState + 0x238 -> _G LuaTableRef
+    inline constexpr size_t    gs_shared_ref        = 0x2a8;     // GlobalState + 0x2a8 -> shared LuaTableRef
 }
 
 inline uintptr_t deobfuscate_lua_state(uintptr_t global_state) noexcept {

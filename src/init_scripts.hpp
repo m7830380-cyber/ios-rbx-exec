@@ -510,7 +510,7 @@ do
         local bc = genv.getscriptbytecode(scr)
         if type(bc) ~= "string" or #bc == 0 then return nil end
         if type(__alterror_load_bytecode) == "function" then
-            local fn = __alterror_load_bytecode(bc, "@" .. scr:GetFullName())
+            local fn = __alterror_load_bytecode(bc, "@" .. scr:GetFullName(), scr)
             if type(fn) == "function" then return fn end
         end
         return loadstring("return nil", "@" .. scr:GetFullName())
@@ -683,11 +683,19 @@ genv.getnilinstances = function()
     return out
 end
 
-genv.getscripts = function()
+genv.getscripts = function(include_core)
     local list = {}
+    local inc = (include_core == true)
+    local core_gui = game:FindFirstChildOfClass("CoreGui")
+    local core_pkgs = game:FindFirstChild("CorePackages")
     for _, v in ipairs(game:GetDescendants()) do
-        if v:IsA("LocalScript") or v:IsA("ModuleScript") then
-            table.insert(list, v)
+        if (inc and v:IsA("CoreScript")) or v:IsA("LocalScript") or v:IsA("ModuleScript") then
+            local is_core = v:IsA("CoreScript")
+                or (core_gui ~= nil and v:IsDescendantOf(core_gui))
+                or (core_pkgs ~= nil and v:IsDescendantOf(core_pkgs))
+            if inc or not is_core then
+                table.insert(list, v)
+            end
         end
     end
     return list
@@ -696,6 +704,15 @@ end
 genv.getrunningscripts = function()
     local list = {}
     local seen = {}
+    if type(__alterror_getrunningscripts_raw) == "function" then
+        for _, scr in ipairs(__alterror_getrunningscripts_raw()) do
+            if typeof(scr) == "Instance" and not seen[scr]
+               and (scr:IsA("LocalScript") or scr:IsA("ModuleScript") or scr:IsA("Script")) then
+                seen[scr] = true
+                table.insert(list, scr)
+            end
+        end
+    end
     if type(getgc) == "function" and type(__alterror_getclosureenv) == "function" then
         for _, v in ipairs(getgc(false)) do
             if type(v) == "function" and not iscclosure(v) and not (isexecutorclosure and isexecutorclosure(v)) then
@@ -712,9 +729,6 @@ genv.getrunningscripts = function()
             end
         end
     end
-    if #list == 0 then
-        return genv.getscripts()
-    end
     return list
 end
 do
@@ -724,6 +738,15 @@ do
     if type(orig_req) == "function" then
         genv.require = function(mod, ...)
             local ok, res = pcall(orig_req, mod, ...)
+            if not ok and type(res) == "string" and res:find("Cannot require a non%-RobloxScript module", 1, false) then
+                if type(getthreadidentity) == "function" and type(setthreadidentity) == "function" then
+                    local prev_id = getthreadidentity()
+                    setthreadidentity(2)
+                    local ok2, res2 = pcall(orig_req, mod, ...)
+                    setthreadidentity(prev_id)
+                    ok, res = ok2, res2
+                end
+            end
             if not ok then
                 if typeof(mod) == "Instance" and mod:IsA("ModuleScript") then
                     errored_modules[mod] = true
@@ -755,17 +778,19 @@ do
                 end
             end
         end
+        if type(__alterror_getrunningscripts_raw) == "function" then
+            for _, scr in ipairs(__alterror_getrunningscripts_raw()) do
+                if typeof(scr) == "Instance" and scr:IsA("ModuleScript")
+                   and not seen[scr] and not errored_modules[scr] then
+                    seen[scr] = true
+                    table.insert(list, scr)
+                end
+            end
+        end
         for mod in pairs(loaded_modules) do
             if typeof(mod) == "Instance" and not seen[mod] and not errored_modules[mod] then
                 seen[mod] = true
                 table.insert(list, mod)
-            end
-        end
-        if #list == 0 then
-            for _, v in ipairs(game:GetDescendants()) do
-                if v:IsA("ModuleScript") and not errored_modules[v] then
-                    table.insert(list, v)
-                end
             end
         end
         return list
@@ -774,6 +799,12 @@ end
 
 genv.getsenv = function(scr)
     assert(typeof(scr) == "Instance", "expected Instance")
+    if type(__alterror_getsenv_raw) == "function" then
+        local env = __alterror_getsenv_raw(scr)
+        if type(env) == "table" then
+            return env
+        end
+    end
     if type(getgc) == "function" and type(__alterror_getclosureenv) == "function" then
         for _, v in ipairs(getgc(false)) do
             if type(v) == "function" and not iscclosure(v) and not (isexecutorclosure and isexecutorclosure(v)) then
@@ -785,6 +816,29 @@ genv.getsenv = function(scr)
         end
     end
     return nil
+end
+
+do
+    local orig_spawn = renv and renv.spawn or spawn
+    if type(orig_spawn) == "function" and type(__alterror_apply_thread_env) == "function" then
+        genv.spawn = function(fn, ...)
+            assert(type(fn) == "function", "expected function")
+            return orig_spawn(function(...)
+                __alterror_apply_thread_env()
+                return fn(...)
+            end)
+        end
+    end
+    local orig_delay = renv and renv.delay or delay
+    if type(orig_delay) == "function" and type(__alterror_apply_thread_env) == "function" then
+        genv.delay = function(sec, fn, ...)
+            assert(type(fn) == "function", "expected function")
+            return orig_delay(sec, function(...)
+                __alterror_apply_thread_env()
+                return fn(...)
+            end)
+        end
+    end
 end
 
 if not genv.getgc then

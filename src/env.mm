@@ -190,6 +190,7 @@ constexpr int LUA_TTABLE         = 6;
 constexpr int LUA_TFUNCTION      = 7;
 constexpr int LUA_TUSERDATA      = 8;
 constexpr int LUA_TTHREAD        = 9;
+constexpr int LUA_TBUFFER        = 10;
 
 constexpr const char* kRegGenv     = "__alterror_genv";
 constexpr const char* kRegRenv     = "__alterror_renv";
@@ -276,7 +277,7 @@ namespace rbx_struct {
     constexpr size_t proto_nups         = 0x06;
     constexpr size_t proto_source       = 0x08;
     constexpr size_t proto_userdata     = 0x28;
-    constexpr size_t proto_code         = 0x30;
+    constexpr size_t proto_code         = 0x68;
     constexpr size_t proto_debugname    = 0x48;
     constexpr size_t proto_k            = 0x60;
     constexpr size_t proto_p            = 0x90;
@@ -284,7 +285,7 @@ namespace rbx_struct {
     constexpr size_t proto_sizep        = 0x9c;
     constexpr size_t proto_sizek        = 0xa8;
     constexpr size_t proto_linedefined  = 0xb0;
-    constexpr size_t proto_sizecode     = 0xb8;
+    constexpr size_t proto_sizecode     = 0xb4;
     constexpr size_t proto_bc_id2       = 0xcc;
     constexpr size_t global_bc_id_off   = 0x5588;
 
@@ -327,7 +328,7 @@ struct Api {
     void        (*pushstring)(lua_State*, const char*) = nullptr;
     void        (*pushcclosurek)(lua_State*, lua_CFunction, const char*, int, lua_Continuation) = nullptr;
     void        (*pushboolean)(lua_State*, int) = nullptr;
-    void        (*pushlightuserdata)(lua_State*, void*) = nullptr;
+    void        (*pushlightuserdatatagged)(lua_State*, void*, int) = nullptr;
     void        (*gettable)(lua_State*, int) = nullptr;
     void        (*getfield)(lua_State*, int, const char*) = nullptr;
     void        (*rawgetfield)(lua_State*, int, const char*) = nullptr;
@@ -364,11 +365,16 @@ struct Api {
     void        (*barrierf)(lua_State*, void*, void*) = nullptr;
     void        (*read_proto)(lua_State*, void*, int, int, const uint8_t*, const StringsAccessor*, const ProtosAccessor*, void*, void*, const char*, size_t*) = nullptr;
     void        (*stdout_printf)(int, const char*, ...) = nullptr;
+    void        (*push_lua_ref)(const void*, lua_State*) = nullptr;
+    void        (*push_instance)(lua_State*, const void*) = nullptr;
+    void*       (*get_global_state_ptr)(lua_State*) = nullptr;
 };
 
 Api g_api;
 std::mutex g_env_mtx;
 std::unordered_set<void*> g_initialized_vms;
+std::mutex g_udata_mt_mtx;
+std::unordered_map<const void*, int> g_udata_mt_to_tag;
 
 template <typename T>
 T resolve(uintptr_t base, uintptr_t off) {
@@ -407,7 +413,7 @@ void init_api(uintptr_t base) {
     g_api.pushstring        = resolve<decltype(g_api.pushstring)>(base, rbx::offsets::luau::lua_pushstring);
     g_api.pushcclosurek     = resolve<decltype(g_api.pushcclosurek)>(base, rbx::offsets::luau::lua_pushcclosk);
     g_api.pushboolean       = resolve<decltype(g_api.pushboolean)>(base, rbx::offsets::luau::lua_pushboolean);
-    g_api.pushlightuserdata = resolve<decltype(g_api.pushlightuserdata)>(base, rbx::offsets::luau::lua_pushludata);
+    g_api.pushlightuserdatatagged = resolve<decltype(g_api.pushlightuserdatatagged)>(base, rbx::offsets::luau::lua_pushludata);
     g_api.gettable          = resolve<decltype(g_api.gettable)>(base, rbx::offsets::luau::lua_gettable);
     g_api.getfield          = resolve<decltype(g_api.getfield)>(base, rbx::offsets::luau::lua_getfield);
     g_api.rawgetfield       = resolve<decltype(g_api.rawgetfield)>(base, rbx::offsets::luau::lua_rawgetfield);
@@ -444,6 +450,15 @@ void init_api(uintptr_t base) {
     g_api.barrierf          = resolve<decltype(g_api.barrierf)>(base, rbx::offsets::luau::luaC_barrierf);
     g_api.read_proto        = resolve<decltype(g_api.read_proto)>(base, rbx::offsets::luau::read_proto);
     g_api.stdout_printf     = resolve<decltype(g_api.stdout_printf)>(base, rbx::offsets::luau::stdout_printf);
+    g_api.push_lua_ref      = resolve<decltype(g_api.push_lua_ref)>(base, rbx::offsets::luau::push_lua_ref);
+    g_api.push_instance     = resolve<decltype(g_api.push_instance)>(base, rbx::offsets::luau::push_instance);
+    g_api.get_global_state_ptr = resolve<decltype(g_api.get_global_state_ptr)>(base, rbx::offsets::actor::get_global_state_ptr);
+}
+
+inline void push_lightuserdata(lua_State* L, void* p, int tag = 0) {
+    if (g_api.pushlightuserdatatagged) {
+        g_api.pushlightuserdatatagged(L, p, tag);
+    }
 }
 
 inline void gc_barrier(lua_State* L, void* parent, void* child) {
@@ -924,7 +939,7 @@ int hook_c_trampoline(lua_State* L) {
 
     g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
     if (g_api.type(L, -1) == LUA_TTABLE && cur_cl) {
-        g_api.pushlightuserdata(L, cur_cl);
+        push_lightuserdata(L, cur_cl);
         g_api.rawget(L, -2);
         g_api.remove(L, -2);
         if (g_api.type(L, -1) == LUA_TFUNCTION) {
@@ -946,7 +961,7 @@ int l_get_hook(lua_State* L) {
     void* target_key = const_cast<void*>(g_api.topointer(L, 1));
     g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
     if (g_api.type(L, -1) == LUA_TTABLE && target_key) {
-        g_api.pushlightuserdata(L, target_key);
+        push_lightuserdata(L, target_key);
         g_api.rawget(L, -2);
         g_api.remove(L, -2);
         return 1;
@@ -996,7 +1011,7 @@ int l_hookfunction(lua_State* L) {
     g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
     bool had_prev = false;
     if (g_api.type(L, -1) == LUA_TTABLE) {
-        g_api.pushlightuserdata(L, old_cl);
+        push_lightuserdata(L, old_cl);
         g_api.rawget(L, -2);
         if (g_api.type(L, -1) == LUA_TFUNCTION) {
             had_prev = true;
@@ -1012,12 +1027,12 @@ int l_hookfunction(lua_State* L) {
         // Save pristine original for restorefunction/isfunctionhooked on first hook
         g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegOrigHooks);
         if (g_api.type(L, -1) == LUA_TTABLE) {
-            g_api.pushlightuserdata(L, old_cl);
+            push_lightuserdata(L, old_cl);
             g_api.rawget(L, -2);
             const bool already_saved = (g_api.type(L, -1) == LUA_TFUNCTION);
             pop(L, 1);
             if (!already_saved) {
-                g_api.pushlightuserdata(L, old_cl);
+                push_lightuserdata(L, old_cl);
                 g_api.pushvalue(L, -3);
                 g_api.rawset(L, -3);
             }
@@ -1033,7 +1048,7 @@ int l_hookfunction(lua_State* L) {
     auto clear_hook_entry = [&]() {
         g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
         if (g_api.type(L, -1) == LUA_TTABLE) {
-            g_api.pushlightuserdata(L, old_cl);
+            push_lightuserdata(L, old_cl);
             g_api.pushnil(L);
             g_api.rawset(L, -3);
         }
@@ -1076,7 +1091,7 @@ int l_hookfunction(lua_State* L) {
         // Fallback trampoline via registry hook table when upvalues differ or C/Lua kinds differ
         g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegHooks);
         if (g_api.type(L, -1) == LUA_TTABLE) {
-            g_api.pushlightuserdata(L, old_cl);
+            push_lightuserdata(L, old_cl);
             g_api.pushvalue(L, 2);
             g_api.rawset(L, -3);
         }
@@ -1129,7 +1144,7 @@ int l_restorefunction(lua_State* L) {
         pop(L, 1);
         return 0;
     }
-    g_api.pushlightuserdata(L, target_ptr);
+    push_lightuserdata(L, target_ptr);
     g_api.rawget(L, -2);
     if (g_api.type(L, -1) != LUA_TFUNCTION) {
         pop(L, 2);
@@ -1145,7 +1160,7 @@ int l_restorefunction(lua_State* L) {
     // Clear saved entry after l_hookfunction so restorefunction isn't re-recorded as hooked
     g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegOrigHooks);
     if (g_api.type(L, -1) == LUA_TTABLE) {
-        g_api.pushlightuserdata(L, target_ptr);
+        push_lightuserdata(L, target_ptr);
         g_api.pushnil(L);
         g_api.rawset(L, -3);
     }
@@ -1162,7 +1177,7 @@ int l_isfunctionhooked(lua_State* L) {
     bool hooked = false;
     g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegOrigHooks);
     if (g_api.type(L, -1) == LUA_TTABLE && target_ptr) {
-        g_api.pushlightuserdata(L, const_cast<void*>(target_ptr));
+        push_lightuserdata(L, const_cast<void*>(target_ptr));
         g_api.rawget(L, -2);
         hooked = (g_api.type(L, -1) == LUA_TFUNCTION);
         pop(L, 1);
@@ -1176,23 +1191,77 @@ int l_isfunctionhooked(lua_State* L) {
 // Metatables & Namecall
 // ---------------------------------------------------------------------------
 
+void disable_udatadirect_for_tag(lua_State* L, int tag) {
+    if (!L || tag < 0 || tag >= rbx_struct::utag_limit) return;
+    const uintptr_t g = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_global);
+    if (!g) return;
+    const uintptr_t entry = g + rbx_struct::global_udatadirect +
+                            static_cast<size_t>(tag) * rbx_struct::udatadirect_size;
+    *reinterpret_cast<void**>(entry + rbx_struct::udatadirect_index) = nullptr;
+    *reinterpret_cast<void**>(entry + rbx_struct::udatadirect_newindex) = nullptr;
+    *reinterpret_cast<void**>(entry + rbx_struct::udatadirect_namecall) = nullptr;
+}
+
+void record_udata_mt(lua_State* L, int ud_idx, int mt_idx) {
+    if (!g_api.userdatatag || g_api.type(L, ud_idx) != LUA_TUSERDATA ||
+        g_api.type(L, mt_idx) != LUA_TTABLE) {
+        return;
+    }
+    const int tag = g_api.userdatatag(L, ud_idx);
+    const void* mt = g_api.topointer(L, mt_idx);
+    if (tag >= 0 && tag < rbx_struct::utag_limit && mt) {
+        std::lock_guard<std::mutex> lock(g_udata_mt_mtx);
+        g_udata_mt_to_tag[mt] = tag;
+    }
+}
+
+void disable_udatadirect_for_mt(lua_State* L, int mt_idx) {
+    if (!L || g_api.type(L, mt_idx) != LUA_TTABLE) return;
+    const void* mt = g_api.topointer(L, mt_idx);
+    if (!mt) return;
+    int tag = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_udata_mt_mtx);
+        auto it = g_udata_mt_to_tag.find(mt);
+        if (it != g_udata_mt_to_tag.end()) {
+            tag = it->second;
+        }
+    }
+    if (tag >= 0) {
+        disable_udatadirect_for_tag(L, tag);
+    }
+}
+
 int l_getrawmetatable(lua_State* L) {
     if (!g_api.getmetatable(L, 1)) {
         g_api.pushnil(L);
+    } else if (g_api.type(L, 1) == LUA_TUSERDATA) {
+        record_udata_mt(L, 1, -1);
     }
     return 1;
 }
 
 int l_setrawmetatable(lua_State* L) {
+    if (g_api.type(L, 1) == LUA_TUSERDATA && g_api.userdatatag) {
+        disable_udatadirect_for_tag(L, g_api.userdatatag(L, 1));
+    }
     g_api.settop(L, 2);
     g_api.setmetatable(L, 1);
+    if (g_api.type(L, 1) == LUA_TUSERDATA && g_api.type(L, 2) == LUA_TTABLE) {
+        record_udata_mt(L, 1, 2);
+    }
     g_api.pushvalue(L, 1);
     return 1;
 }
 
 int l_setreadonly(lua_State* L) {
     if (g_api.type(L, 1) == LUA_TTABLE) {
-        g_api.setreadonly(L, 1, g_api.toboolean(L, 2));
+        const int ro = g_api.toboolean(L, 2);
+        if (!ro) {
+            disable_udatadirect_for_mt(L, 1);
+        }
+        g_api.setreadonly(L, 1, ro);
     }
     return 0;
 }
@@ -1237,21 +1306,10 @@ int l_makereadonly(lua_State* L) {
 
 int l_makewritable(lua_State* L) {
     if (g_api.type(L, 1) == LUA_TTABLE) {
+        disable_udatadirect_for_mt(L, 1);
         g_api.setreadonly(L, 1, 0);
     }
     return 0;
-}
-
-void disable_udatadirect_for_tag(lua_State* L, int tag) {
-    if (!L || tag < 0 || tag >= rbx_struct::utag_limit) return;
-    const uintptr_t g = *reinterpret_cast<const uintptr_t*>(
-        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_global);
-    if (!g) return;
-    const uintptr_t entry = g + rbx_struct::global_udatadirect +
-                            static_cast<size_t>(tag) * rbx_struct::udatadirect_size;
-    *reinterpret_cast<void**>(entry + rbx_struct::udatadirect_index) = nullptr;
-    *reinterpret_cast<void**>(entry + rbx_struct::udatadirect_newindex) = nullptr;
-    *reinterpret_cast<void**>(entry + rbx_struct::udatadirect_namecall) = nullptr;
 }
 
 int l_disable_udatadirect(lua_State* L) {
@@ -1932,6 +1990,7 @@ int l_install_instance_c_hooks(lua_State* L) {
 
     if (g_api.getmetatable(L, 1)) {
         if (g_api.type(L, -1) == LUA_TTABLE) {
+            record_udata_mt(L, 1, -1);
             const int was_ro = g_api.getreadonly ? g_api.getreadonly(L, -1) : 0;
             g_api.setreadonly(L, -1, 0);
             install_metatable_c_hook(L, -1, "__namecall", c_inst_namecall_hook, "__namecall");
@@ -1966,6 +2025,7 @@ int l_install_signal_c_hooks(lua_State* L) {
 
     if (g_api.getmetatable(L, 1)) {
         if (g_api.type(L, -1) == LUA_TTABLE) {
+            record_udata_mt(L, 1, -1);
             const int was_ro = g_api.getreadonly ? g_api.getreadonly(L, -1) : 0;
             g_api.setreadonly(L, -1, 0);
             install_metatable_c_hook(L, -1, "__index", c_sig_index_hook, "__index");
@@ -1992,10 +2052,33 @@ int l_debug_getupvalue(lua_State* L) {
 }
 
 int l_debug_setupvalue(lua_State* L) {
-    const int idx = g_api.tointegerx(L, 2, nullptr);
+    if (g_api.type(L, 1) != LUA_TFUNCTION) {
+        if (g_api.error) {
+            g_api.pushstring(L, "invalid argument #1 to 'setupvalue' (function expected)");
+            g_api.error(L);
+        }
+        return 0;
+    }
+    int isnum = 0;
+    const int idx = g_api.tointegerx(L, 2, &isnum);
+    if (!isnum || idx < 1 || g_api.gettop(L) < 3) {
+        if (g_api.error) {
+            g_api.pushstring(L, "upvalue index out of range");
+            g_api.error(L);
+        }
+        return 0;
+    }
     g_api.pushvalue(L, 3);
     const char* name = g_api.setupvalue(L, 1, idx);
-    g_api.pushboolean(L, name != nullptr ? 1 : 0);
+    if (!name) {
+        pop(L, 1);
+        if (g_api.error) {
+            g_api.pushstring(L, "upvalue index out of range");
+            g_api.error(L);
+        }
+        return 0;
+    }
+    g_api.pushstring(L, name);
     return 1;
 }
 
@@ -2015,16 +2098,23 @@ bool is_primitive_constant_tt(int32_t tt) {
 
 int l_debug_getconstant(lua_State* L) {
     if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1)) {
-        g_api.pushnil(L);
-        return 1;
+        if (g_api.error) {
+            g_api.pushstring(L, "Lua function expected");
+            g_api.error(L);
+        }
+        return 0;
     }
     const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
     const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
-    const int idx = g_api.tointegerx(L, 2, nullptr);
+    int isnum = 0;
+    const int idx = g_api.tointegerx(L, 2, &isnum);
     const int32_t sizek = proto ? *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizek) : 0;
-    if (!proto || idx < 1 || idx > sizek) {
-        g_api.pushnil(L);
-        return 1;
+    if (!proto || !isnum || idx < 1 || idx > sizek) {
+        if (g_api.error) {
+            g_api.pushstring(L, "constant index out of range");
+            g_api.error(L);
+        }
+        return 0;
     }
     const uint8_t* k = *reinterpret_cast<const uint8_t* const*>(proto + rbx_struct::proto_k);
     const uint8_t* tv = k + static_cast<size_t>(idx - 1) * rbx_struct::tvalue_size;
@@ -2038,10 +2128,14 @@ int l_debug_getconstant(lua_State* L) {
 }
 
 int l_debug_getconstants(lua_State* L) {
-    g_api.createtable(L, 0, 0);
     if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1)) {
-        return 1;
+        if (g_api.error) {
+            g_api.pushstring(L, "Lua function expected");
+            g_api.error(L);
+        }
+        return 0;
     }
+    g_api.createtable(L, 0, 0);
     const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
     const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
     if (!proto) return 1;
@@ -2060,13 +2154,26 @@ int l_debug_getconstants(lua_State* L) {
 }
 
 int l_debug_setconstant(lua_State* L) {
-    if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1)) return 0;
+    if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1)) {
+        if (g_api.error) {
+            g_api.pushstring(L, "Lua function expected");
+            g_api.error(L);
+        }
+        return 0;
+    }
     const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
     auto* proto = cl ? *reinterpret_cast<uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
-    const int idx = g_api.tointegerx(L, 2, nullptr);
+    int isnum = 0;
+    const int idx = g_api.tointegerx(L, 2, &isnum);
     const int32_t sizek = proto ? *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizek) : 0;
     const uint8_t* src_tv = stack_tvalue_at(L, 3);
-    if (!proto || !src_tv || idx < 1 || idx > sizek) return 0;
+    if (!proto || !src_tv || !isnum || idx < 1 || idx > sizek) {
+        if (g_api.error) {
+            g_api.pushstring(L, "constant index out of range");
+            g_api.error(L);
+        }
+        return 0;
+    }
 
     uint8_t* k = *reinterpret_cast<uint8_t* const*>(proto + rbx_struct::proto_k);
     if (!k) return 0;
@@ -2147,19 +2254,24 @@ inline void push_gc_object(lua_State* L, void* obj, int tt) {
 int l_debug_getproto(lua_State* L) {
     const bool active = (g_api.gettop(L) >= 3 && g_api.toboolean(L, 3) != 0);
     if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1)) {
-        if (active) g_api.createtable(L, 0, 0);
-        else g_api.pushnil(L);
-        return 1;
+        if (g_api.error) {
+            g_api.pushstring(L, "Lua function expected");
+            g_api.error(L);
+        }
+        return 0;
     }
     const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
     const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
-    const int idx = g_api.tointegerx(L, 2, nullptr);
+    int isnum = 0;
+    const int idx = g_api.tointegerx(L, 2, &isnum);
     const int32_t sizep = proto ? *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizep) : 0;
     void* const* p_arr = proto ? *reinterpret_cast<void* const* const*>(proto + rbx_struct::proto_p) : nullptr;
-    if (!proto || !p_arr || idx < 1 || idx > sizep) {
-        if (active) g_api.createtable(L, 0, 0);
-        else g_api.pushnil(L);
-        return 1;
+    if (!proto || !p_arr || !isnum || idx < 1 || idx > sizep) {
+        if (g_api.error) {
+            g_api.pushstring(L, "proto index out of range");
+            g_api.error(L);
+        }
+        return 0;
     }
     void* sub = p_arr[idx - 1];
     if (active) {
@@ -2188,10 +2300,14 @@ int l_debug_getproto(lua_State* L) {
 }
 
 int l_debug_getprotos(lua_State* L) {
-    g_api.createtable(L, 0, 0);
     if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.iscfunction(L, 1)) {
-        return 1;
+        if (g_api.error) {
+            g_api.pushstring(L, "Lua function expected");
+            g_api.error(L);
+        }
+        return 0;
     }
+    g_api.createtable(L, 0, 0);
     const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
     const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
     if (!proto) return 1;
@@ -2337,7 +2453,9 @@ int l_getgc(lua_State* L) {
     set_last_api_breadcrumb("getgc");
     const bool include_tables = (g_api.gettop(L) >= 1 && g_api.toboolean(L, 1) != 0);
     uint32_t mask = (1u << LUA_TFUNCTION);
-    if (include_tables) mask |= (1u << LUA_TTABLE);
+    if (include_tables) {
+        mask |= (1u << LUA_TTABLE) | (1u << LUA_TUSERDATA) | (1u << LUA_TBUFFER);
+    }
     GcPauseGuard gc_guard(L);
     std::vector<std::pair<void*, uint8_t>> objs;
     collect_gc_objects(L, mask, objs);
@@ -2706,7 +2824,7 @@ int l_compareinstances(lua_State* L) {
 
 bool push_instance_cache_table(lua_State* L) {
     if (!g_api.base) return false;
-    g_api.pushlightuserdata(L, reinterpret_cast<void*>(
+    push_lightuserdata(L, reinterpret_cast<void*>(
         g_api.base + rbx::offsets::instance_cache::registry_key));
     g_api.rawget(L, LUA_REGISTRYINDEX);
     if (g_api.type(L, -1) == LUA_TTABLE) return true;
@@ -2727,7 +2845,7 @@ int l_cache_invalidate(lua_State* L) {
     void* inst = instance_raw_ptr_at(L, 1);
     if (!inst) return 0;
     if (push_instance_cache_table(L)) {
-        g_api.pushlightuserdata(L, inst);
+        push_lightuserdata(L, inst);
         g_api.pushnil(L);
         g_api.rawset(L, -3);
         pop(L, 1);
@@ -2740,7 +2858,7 @@ int l_cache_iscached(lua_State* L) {
     void* inst = instance_raw_ptr_at(L, 1);
     bool cached = false;
     if (inst && push_instance_cache_table(L)) {
-        g_api.pushlightuserdata(L, inst);
+        push_lightuserdata(L, inst);
         g_api.rawget(L, -2);
         cached = (g_api.type(L, -1) != LUA_TNIL && g_api.rawequal(L, 1, -1) != 0);
         pop(L, 2);
@@ -2754,7 +2872,7 @@ int l_cache_replace(lua_State* L) {
     void* inst = instance_raw_ptr_at(L, 1);
     if (!inst || g_api.gettop(L) < 2) return 0;
     if (push_instance_cache_table(L)) {
-        g_api.pushlightuserdata(L, inst);
+        push_lightuserdata(L, inst);
         g_api.pushvalue(L, 2);
         g_api.rawset(L, -3);
         pop(L, 1);
@@ -4146,21 +4264,40 @@ int l_isourthread(lua_State* L) {
     return 1;
 }
 
-int l_getscriptfromthread(lua_State* L) {
-    lua_State* target = L;
-    if (g_api.gettop(L) >= 1 && g_api.type(L, 1) == LUA_TTHREAD) {
-        const uint8_t* tv = stack_tvalue_at(L, 1);
-        target = tv ? *reinterpret_cast<lua_State* const*>(tv) : nullptr;
-    } else if (g_api.gettop(L) >= 1) {
-        g_api.pushnil(L);
-        return 1;
-    }
-    if (!target || thread_in_our_threads(L, target)) {
-        g_api.pushnil(L);
-        return 1;
+const char* get_descriptor_rtti_name(const void* obj) noexcept;
+void set_proto_caps_recursive(void* proto) noexcept;
+
+bool extract_thread_script(lua_State* L, lua_State* target) {
+    if (!target) return false;
+
+    // 1. Authoritative check: Roblox ExtraSpace weak_ptr<BaseScript> (+0x68/+0x70)
+    const uintptr_t es = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(target) + rbx::offsets::extraspace::lua_state_off);
+    if (es && is_valid_userspace_ptr(reinterpret_cast<const void*>(es)) && g_api.push_instance) {
+        void* s_ptr = *reinterpret_cast<void* const*>(es + rbx::offsets::extraspace::script_ptr);
+        void* s_ctrl = *reinterpret_cast<void* const*>(es + rbx::offsets::extraspace::script_ctrl);
+        if (s_ptr && s_ctrl && is_valid_userspace_ptr(s_ptr) && is_valid_userspace_ptr(s_ctrl)) {
+            const int64_t owners = *reinterpret_cast<const int64_t*>(
+                reinterpret_cast<uintptr_t>(s_ctrl) + 0x08);
+            if (owners >= 0) {
+                const void* cd = *reinterpret_cast<const void* const*>(
+                    reinterpret_cast<uintptr_t>(s_ptr) + rbx::offsets::instance::class_desc);
+                if (cd && get_descriptor_rtti_name(cd)) {
+                    struct SharedPair {
+                        void* ptr;
+                        void* ctrl;
+                    } sp{s_ptr, s_ctrl};
+                    g_api.push_instance(L, &sp);
+                    if (is_userdata_type(L, -1, "Instance")) {
+                        return true;
+                    }
+                    pop(L, 1);
+                }
+            }
+        }
     }
 
-    // 1. Check active Lua frames on target thread for env.script
+    // 2. Active Lua frames on target thread for env.script (must be a real Instance)
     const uint8_t* base_ci = *reinterpret_cast<const uint8_t* const*>(
         reinterpret_cast<uintptr_t>(target) + rbx_struct::state_base_ci);
     const uint8_t* ci = *reinterpret_cast<const uint8_t* const*>(
@@ -4176,28 +4313,148 @@ int l_getscriptfromthread(lua_State* L) {
             if (!env) continue;
             push_gc_object(L, env, LUA_TTABLE);
             g_api.rawgetfield(L, -1, "script");
-            if (g_api.type(L, -1) == LUA_TUSERDATA) {
+            if (is_userdata_type(L, -1, "Instance")) {
                 g_api.remove(L, -2);
-                return 1;
+                return true;
             }
             pop(L, 2);
         }
     }
 
-    // 2. Fallback: check target thread's global table (gt)
+    // 3. Fallback: check target thread's global table (gt)
     void* gt = *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(target) + rbx_struct::state_gt);
     if (gt) {
         push_gc_object(L, gt, LUA_TTABLE);
         g_api.rawgetfield(L, -1, "script");
-        if (g_api.type(L, -1) == LUA_TUSERDATA) {
+        if (is_userdata_type(L, -1, "Instance")) {
             g_api.remove(L, -2);
-            return 1;
+            return true;
         }
         pop(L, 2);
     }
 
+    return false;
+}
+
+int l_getscriptfromthread(lua_State* L) {
+    lua_State* target = L;
+    if (g_api.gettop(L) >= 1 && g_api.type(L, 1) == LUA_TTHREAD) {
+        const uint8_t* tv = stack_tvalue_at(L, 1);
+        target = tv ? *reinterpret_cast<lua_State* const*>(tv) : nullptr;
+    } else if (g_api.gettop(L) >= 1) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    if (!target || thread_in_our_threads(L, target)) {
+        g_api.pushnil(L);
+        return 1;
+    }
+    if (extract_thread_script(L, target)) {
+        return 1;
+    }
     g_api.pushnil(L);
     return 1;
+}
+
+int l_getsenv_raw(lua_State* L) {
+    void* target_inst = instance_raw_ptr_at(L, 1);
+    if (!target_inst) {
+        g_api.pushnil(L);
+        return 1;
+    }
+
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegRenv);
+    const void* renv = g_api.topointer(L, -1);
+    pop(L, 1);
+    const void* genv = g_genv_ptr.load(std::memory_order_acquire);
+
+    GcPauseGuard gc_guard(L);
+    std::vector<std::pair<void*, uint8_t>> threads;
+    collect_gc_objects(L, (1u << LUA_TTHREAD), threads);
+
+    for (const auto& [obj, tt] : threads) {
+        (void)tt;
+        auto* T = reinterpret_cast<lua_State*>(obj);
+        if (!T || T == L || thread_in_our_threads(L, T)) continue;
+
+        const uintptr_t es = *reinterpret_cast<const uintptr_t*>(
+            reinterpret_cast<uintptr_t>(T) + rbx::offsets::extraspace::lua_state_off);
+        if (!es || !is_valid_userspace_ptr(reinterpret_cast<const void*>(es))) continue;
+        void* s_ptr = *reinterpret_cast<void* const*>(es + rbx::offsets::extraspace::script_ptr);
+        if (s_ptr != target_inst) continue;
+
+        void* s_ctrl = *reinterpret_cast<void* const*>(es + rbx::offsets::extraspace::script_ctrl);
+        if (s_ctrl && is_valid_userspace_ptr(s_ctrl)) {
+            const int64_t owners = *reinterpret_cast<const int64_t*>(
+                reinterpret_cast<uintptr_t>(s_ctrl) + 0x08);
+            if (owners < 0) continue;
+        }
+
+        // Prefer active Lua frame env, falling back to thread's gt (even if script was set to nil)
+        const uint8_t* base_ci = *reinterpret_cast<const uint8_t* const*>(
+            reinterpret_cast<uintptr_t>(T) + rbx_struct::state_base_ci);
+        const uint8_t* ci = *reinterpret_cast<const uint8_t* const*>(
+            reinterpret_cast<uintptr_t>(T) + rbx_struct::state_ci);
+        if (base_ci && ci && ci >= base_ci) {
+            for (const uint8_t* p = ci; p > base_ci; p -= rbx_struct::ci_size) {
+                const uint8_t* func_tv = *reinterpret_cast<const uint8_t* const*>(p + rbx_struct::ci_func);
+                if (!func_tv) continue;
+                if (*reinterpret_cast<const int32_t*>(func_tv + rbx_struct::tvalue_tt_off) != LUA_TFUNCTION) continue;
+                const auto* cl = *reinterpret_cast<const uint8_t* const*>(func_tv);
+                if (!cl || cl[rbx_struct::cl_isC] != 0) continue;
+                void* env = *reinterpret_cast<void* const*>(cl + rbx_struct::cl_env);
+                if (env && env != renv && env != genv) {
+                    push_gc_object(L, env, LUA_TTABLE);
+                    return 1;
+                }
+            }
+        }
+
+        void* gt = *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(T) + rbx_struct::state_gt);
+        if (gt && gt != renv && gt != genv) {
+            push_gc_object(L, gt, LUA_TTABLE);
+            return 1;
+        }
+    }
+
+    g_api.pushnil(L);
+    return 1;
+}
+
+int l_getrunningscripts_raw(lua_State* L) {
+    GcPauseGuard gc_guard(L);
+    std::vector<std::pair<void*, uint8_t>> threads;
+    collect_gc_objects(L, (1u << LUA_TTHREAD), threads);
+
+    g_api.createtable(L, 0, 0);
+    std::unordered_set<void*> seen;
+    int out_idx = 1;
+    for (const auto& [obj, tt] : threads) {
+        (void)tt;
+        auto* T = reinterpret_cast<lua_State*>(obj);
+        if (!T || T == L || thread_in_our_threads(L, T)) continue;
+
+        const uint8_t* base_ci = *reinterpret_cast<const uint8_t* const*>(
+            reinterpret_cast<uintptr_t>(T) + rbx_struct::state_base_ci);
+        const uint8_t* ci = *reinterpret_cast<const uint8_t* const*>(
+            reinterpret_cast<uintptr_t>(T) + rbx_struct::state_ci);
+        if (!base_ci || !ci || ci <= base_ci) continue;
+
+        if (extract_thread_script(L, T)) {
+            void* inst = instance_raw_ptr_at(L, -1);
+            if (inst && seen.insert(inst).second) {
+                g_api.rawseti(L, -2, out_idx++);
+            } else {
+                pop(L, 1);
+            }
+        }
+    }
+    return 1;
+}
+
+int l_apply_thread_env(lua_State* L) {
+    apply_executor_thread_env(g_api.base, L);
+    return 0;
 }
 
 int l_gethwid(lua_State* L) {
@@ -4234,7 +4491,31 @@ int l_load_bytecode_helper(lua_State* L) {
         g_api.pushnil(L);
         return 1;
     }
-    apply_executor_env(g_api.base, L);
+    if (!g_api.iscfunction(L, -1)) {
+        const void* cl = g_api.topointer(L, -1);
+        if (cl) {
+            void* root = *reinterpret_cast<void* const*>(
+                reinterpret_cast<uintptr_t>(cl) + rbx_struct::cl_l_p);
+            set_proto_caps_recursive(root);
+        }
+    }
+    if (g_api.gettop(L) >= 4 && is_userdata_type(L, 3, "Instance")) {
+        g_api.createtable(L, 0, 1);
+        g_api.pushvalue(L, 3);
+        g_api.setfield(L, -2, "script");
+        g_api.createtable(L, 0, 1);
+        g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegRenv);
+        g_api.setfield(L, -2, "__index");
+        g_api.setmetatable(L, -2);
+        g_api.setfenv(L, -2);
+    } else {
+        g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegRenv);
+        if (g_api.type(L, -1) == LUA_TTABLE) {
+            g_api.setfenv(L, -2);
+        } else {
+            pop(L, 1);
+        }
+    }
     return 1;
 }
 
@@ -4912,8 +5193,62 @@ int l_replicatesignal(lua_State* L) {
         using ClearVecFn = void (*)(FakeVec*, VariantSlot*);
         auto clear_fn = resolve<ClearVecFn>(g_api.base, rbx::offsets::signal_rep::event_vec_clear);
 
+        const uintptr_t desc_addr = reinterpret_cast<uintptr_t>(desc);
+        const uintptr_t sig_begin = *reinterpret_cast<const uintptr_t*>(
+            desc_addr + rbx::offsets::reflection::event_sig_begin);
+        const uintptr_t sig_end = *reinterpret_cast<const uintptr_t*>(
+            desc_addr + rbx::offsets::reflection::event_sig_end);
+        size_t sig_count = 0;
+        if (sig_begin && sig_end >= sig_begin && (sig_begin & 7) == 0 && (sig_end & 7) == 0) {
+            const uintptr_t diff = sig_end - sig_begin;
+            if (diff % rbx::offsets::reflection::event_arg_stride == 0) {
+                sig_count = diff / rbx::offsets::reflection::event_arg_stride;
+                if (sig_count > 64) sig_count = 0;
+            }
+        }
+
         for (int i = 0; i < argc; ++i) {
-            if (!conv_fn(L, 2 + i, &vars[static_cast<size_t>(i)], 1)) {
+            bool converted = false;
+            const int arg_tt = g_api.type(L, 2 + i);
+            if (static_cast<size_t>(i) < sig_count && arg_tt == LUA_TNUMBER) {
+                const uintptr_t arg_desc =
+                    sig_begin + static_cast<size_t>(i) * rbx::offsets::reflection::event_arg_stride;
+                const void* obj_type = *reinterpret_cast<const void* const*>(
+                    arg_desc + rbx::offsets::reflection::arg_obj_type);
+                const void* base_type = *reinterpret_cast<const void* const*>(
+                    arg_desc + rbx::offsets::reflection::arg_base_type);
+                if (!obj_type && base_type &&
+                    (reinterpret_cast<uintptr_t>(base_type) & (sizeof(uintptr_t) - 1)) == 0 &&
+                    get_descriptor_rtti_name(base_type)) {
+                    const std::string tname = safe_descriptor_name(base_type);
+                    const double num = g_api.tonumberx(L, 2 + i, nullptr);
+                    if (tname == "int") {
+                        const int32_t v = static_cast<int32_t>(num);
+                        std::memcpy(vars[static_cast<size_t>(i)].bytes, &base_type, sizeof(base_type));
+                        std::memcpy(vars[static_cast<size_t>(i)].bytes + 0x10, &v, sizeof(v));
+                        converted = true;
+                    } else if (tname == "int64") {
+                        const int64_t v = static_cast<int64_t>(num);
+                        std::memcpy(vars[static_cast<size_t>(i)].bytes, &base_type, sizeof(base_type));
+                        std::memcpy(vars[static_cast<size_t>(i)].bytes + 0x10, &v, sizeof(v));
+                        converted = true;
+                    } else if (tname == "float") {
+                        const float v = static_cast<float>(num);
+                        std::memcpy(vars[static_cast<size_t>(i)].bytes, &base_type, sizeof(base_type));
+                        std::memcpy(vars[static_cast<size_t>(i)].bytes + 0x10, &v, sizeof(v));
+                        converted = true;
+                    }
+                }
+            }
+            if (!converted) {
+                if (arg_tt == LUA_TNIL) {
+                    conv_fn(L, 2 + i, &vars[static_cast<size_t>(i)], 0);
+                    converted = true;
+                } else {
+                    converted = conv_fn(L, 2 + i, &vars[static_cast<size_t>(i)], 1);
+                }
+            }
+            if (!converted) {
                 if (i > 0) {
                     FakeVec fv{vars.data(), vars.data() + i, vars.data() + vars.size()};
                     clear_fn(&fv, fv.begin);
@@ -4971,10 +5306,25 @@ bool read_script_protected_bytecode(lua_State* L, int idx, std::string& out_bc, 
     void* inst = *reinterpret_cast<void* const*>(ud);
     if (!is_valid_userspace_ptr(inst)) return false;
 
-    const size_t ps_off = (cname == "CoreScript")
-                              ? rbx::offsets::script_bytecode::corescript_ps_off
-                              : rbx::offsets::script_bytecode::protected_string_off;
-    const uintptr_t ps_addr = reinterpret_cast<uintptr_t>(inst) + ps_off;
+    std::vector<size_t> candidate_offs;
+    const auto base_ps_off = [&]() -> bool {
+        return *reinterpret_cast<const int32_t*>(
+                   reinterpret_cast<uintptr_t>(inst) +
+                   rbx::offsets::script_bytecode::basescript_ps_flag) == 1;
+    };
+    if (cname == "ModuleScript") {
+        candidate_offs.push_back(rbx::offsets::script_bytecode::protected_string_off);
+    } else if (cname == "CoreScript") {
+        candidate_offs.push_back(rbx::offsets::script_bytecode::corescript_ps_off);
+        candidate_offs.push_back(rbx::offsets::script_bytecode::localscript_ps_off);
+        if (base_ps_off()) candidate_offs.push_back(rbx::offsets::script_bytecode::basescript_ps_off);
+    } else if (cname == "LocalScript") {
+        candidate_offs.push_back(rbx::offsets::script_bytecode::localscript_ps_off);
+        if (base_ps_off()) candidate_offs.push_back(rbx::offsets::script_bytecode::basescript_ps_off);
+    } else {
+        if (base_ps_off()) candidate_offs.push_back(rbx::offsets::script_bytecode::basescript_ps_off);
+        candidate_offs.push_back(rbx::offsets::script_bytecode::localscript_ps_off);
+    }
 
     struct BytecodeSpan {
         const char* data;
@@ -4995,47 +5345,52 @@ bool read_script_protected_bytecode(lua_State* L, int idx, std::string& out_bc, 
     };
 
     // ProtectedString layout: +0x00 source SharedString, +0x08 bytecode SharedString
-    BytecodeSpan span{};
-    if (view_shared_string(reinterpret_cast<const void*>(ps_addr + 8), span)) {
-        if (span.size >= 12) {
-            std::vector<uint8_t> tmp(span.size);
-            std::memcpy(tmp.data(), span.data, span.size);
-            uint8_t key4[4];
-            for (int i = 0; i < 4; ++i) {
-                key4[i] = static_cast<uint8_t>(
-                    (tmp[i] ^ static_cast<uint8_t>("RSB1"[i])) - i * 41);
-            }
-            for (size_t i = 0; i < tmp.size(); ++i) {
-                tmp[i] ^= static_cast<uint8_t>(key4[i & 3] + i * 41);
-            }
-            uint32_t unc_size = 0;
-            uint32_t zmagic = 0;
-            std::memcpy(&unc_size, tmp.data() + 4, sizeof(unc_size));
-            std::memcpy(&zmagic, tmp.data() + 8, sizeof(zmagic));
-            if (zmagic == 0xFD2FB528u && unc_size > 0 && unc_size < 64u * 1024u * 1024u) {
-                std::string raw(unc_size, '\0');
-                using ZstdDecompressFn = size_t (*)(void*, size_t, const void*, size_t);
-                const size_t dec_res = resolve<ZstdDecompressFn>(
-                    g_api.base, rbx::offsets::script_bytecode::zstd_decompress)(
-                    &raw[0], unc_size, tmp.data() + 8, tmp.size() - 8);
-                if (dec_res > 0 && dec_res <= unc_size) {
-                    raw.resize(dec_res);
-                    out_bc = std::move(raw);
-                    return true;
+    for (size_t ps_off : candidate_offs) {
+        const uintptr_t ps_addr = reinterpret_cast<uintptr_t>(inst) + ps_off;
+        BytecodeSpan span{};
+        if (view_shared_string(reinterpret_cast<const void*>(ps_addr + 8), span)) {
+            if (span.size >= 12) {
+                std::vector<uint8_t> tmp(span.size);
+                std::memcpy(tmp.data(), span.data, span.size);
+                uint8_t key4[4];
+                for (int i = 0; i < 4; ++i) {
+                    key4[i] = static_cast<uint8_t>(
+                        (tmp[i] ^ static_cast<uint8_t>("RSB1"[i])) - i * 41);
+                }
+                for (size_t i = 0; i < tmp.size(); ++i) {
+                    tmp[i] ^= static_cast<uint8_t>(key4[i & 3] + i * 41);
+                }
+                uint32_t unc_size = 0;
+                uint32_t zmagic = 0;
+                std::memcpy(&unc_size, tmp.data() + 4, sizeof(unc_size));
+                std::memcpy(&zmagic, tmp.data() + 8, sizeof(zmagic));
+                if (zmagic == 0xFD2FB528u && unc_size > 0 && unc_size < 64u * 1024u * 1024u) {
+                    std::string raw(unc_size, '\0');
+                    using ZstdDecompressFn = size_t (*)(void*, size_t, const void*, size_t);
+                    const size_t dec_res = resolve<ZstdDecompressFn>(
+                        g_api.base, rbx::offsets::script_bytecode::zstd_decompress)(
+                        &raw[0], unc_size, tmp.data() + 8, tmp.size() - 8);
+                    if (dec_res > 0 && dec_res <= unc_size) {
+                        raw.resize(dec_res);
+                        out_bc = std::move(raw);
+                        return true;
+                    }
                 }
             }
+
+            const uint8_t b0 = static_cast<uint8_t>(span.data[0]);
+            if (b0 >= 3 && b0 <= 14) {
+                out_bc.assign(span.data, span.size);
+                return true;
+            }
         }
 
-        const uint8_t b0 = static_cast<uint8_t>(span.data[0]);
-        if (b0 >= 3 && b0 <= 14) {
-            out_bc.assign(span.data, span.size);
-            return true;
+        if (out_src.empty()) {
+            BytecodeSpan src_span{};
+            if (view_shared_string(reinterpret_cast<const void*>(ps_addr), src_span)) {
+                out_src.assign(src_span.data, src_span.size);
+            }
         }
-    }
-
-    BytecodeSpan src_span{};
-    if (view_shared_string(reinterpret_cast<const void*>(ps_addr), src_span)) {
-        out_src.assign(src_span.data, src_span.size);
     }
     return false;
 }
@@ -5831,7 +6186,34 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     g_api.createtable(L_vm, 0, 0);
     g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegOrigHooks);
 
-    // 2. Save real Game VM globals as __alterror_renv
+    // 2. Populate _G and shared on Game VM globals (base L_vm->gt lacks them before per-script setup)
+    if (g_api.push_lua_ref && g_api.get_global_state_ptr) {
+        if (const uintptr_t gs = reinterpret_cast<uintptr_t>(g_api.get_global_state_ptr(L_vm))) {
+            const int was_ro = g_api.getreadonly ? g_api.getreadonly(L_vm, LUA_GLOBALSINDEX) : 0;
+            if (g_api.setreadonly && was_ro) g_api.setreadonly(L_vm, LUA_GLOBALSINDEX, 0);
+
+            auto populate_global_ref = [&](size_t ref_off, const char* key) {
+                g_api.rawgetfield(L_vm, LUA_GLOBALSINDEX, key);
+                const bool missing = (g_api.type(L_vm, -1) == LUA_TNIL);
+                pop(L_vm, 1);
+                if (!missing) return;
+                g_api.push_lua_ref(reinterpret_cast<const void*>(gs + ref_off), L_vm);
+                if (g_api.type(L_vm, -1) == LUA_TTABLE) {
+                    g_api.setfield(L_vm, LUA_GLOBALSINDEX, key);
+                } else {
+                    pop(L_vm, 1);
+                    g_api.createtable(L_vm, 0, 0);
+                    g_api.setfield(L_vm, LUA_GLOBALSINDEX, key);
+                }
+            };
+            populate_global_ref(rbx::offsets::actor::gs_g_ref, "_G");
+            populate_global_ref(rbx::offsets::actor::gs_shared_ref, "shared");
+
+            if (g_api.setreadonly && was_ro) g_api.setreadonly(L_vm, LUA_GLOBALSINDEX, 1);
+        }
+    }
+
+    // Save real Game VM globals as __alterror_renv
     g_api.pushvalue(L_vm, LUA_GLOBALSINDEX);
     g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegRenv);
 
@@ -5914,6 +6296,9 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "__alterror_debug_setname", l_debug_setname);
     register_fn(L_vm, -1, "__alterror_debug_setinfo", l_debug_setinfo);
     register_fn(L_vm, -1, "__alterror_getclosureenv", l_getclosureenv);
+    register_fn(L_vm, -1, "__alterror_getsenv_raw", l_getsenv_raw);
+    register_fn(L_vm, -1, "__alterror_getrunningscripts_raw", l_getrunningscripts_raw);
+    register_fn(L_vm, -1, "__alterror_apply_thread_env", l_apply_thread_env);
 
     register_fn(L_vm, -1, "__alterror_debug_getupvalue", l_debug_getupvalue);
     register_fn(L_vm, -1, "__alterror_debug_setupvalue", l_debug_setupvalue);

@@ -908,6 +908,7 @@ int l_filtergc(lua_State* L) {
                     if (want != (fname ? fname : "")) match = false;
                 }
                 lua_pop(L, 1);
+            }
             if (has_opts && match) {
                 lua_getfield(L, 2, "Constants");
                 if (lua_istable(L, -1)) {

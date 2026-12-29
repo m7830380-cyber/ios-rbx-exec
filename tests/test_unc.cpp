@@ -2389,6 +2389,21 @@ int l_getscriptbytecode(lua_State* L) {
         lua_pushnil(L);
         return 1;
     }
+    lua_getfield(L, 1, "Source");
+    std::string src;
+    if (lua_isstring(L, -1)) {
+        size_t len = 0;
+        const char* s = lua_tolstring(L, -1, &len);
+        if (s && len > 0) src.assign(s, len);
+    }
+    lua_pop(L, 1);
+    if (!src.empty()) {
+        std::string bc;
+        if (alterror::compile_luau(src, bc)) {
+            lua_pushlstring(L, bc.data(), bc.size());
+            return 1;
+        }
+    }
     lua_getfield(L, 1, "Parent");
     const bool has_parent = !lua_isnil(L, -1);
     lua_pop(L, 1);
@@ -2710,7 +2725,15 @@ void install_mock_roblox_env(lua_State* L) {
                         end
                     end
                 elseif key == "Clone" then
-                    return function() return Instance.new(raw.ClassName) end
+                    return function()
+                        local copy = Instance.new(raw.ClassName)
+                        local cr = get_raw(copy)
+                        if cr then
+                            cr.Name = raw.Name
+                            if raw.Source ~= nil then cr.Source = raw.Source end
+                        end
+                        return copy
+                    end
                 end
                 for _, ch in ipairs(raw._children) do
                     if ch.Name == key then return ch end
@@ -2906,6 +2929,7 @@ void install_mock_roblox_env(lua_State* L) {
         local orig_typeof = typeof
         typeof = function(v)
             if type(v) == "userdata" and __mock_instance_id(v) ~= nil then return "Instance" end
+            if type(v) == "table" and getmetatable(v) == sig_mt then return "RBXScriptSignal" end
             return type(v)
         end
 
@@ -2936,15 +2960,24 @@ void install_mock_roblox_env(lua_State* L) {
         local rg = make_instance("Folder", cg); rg.Name = "RobloxGui"
         local mods = make_instance("Folder", rg); mods.Name = "Modules"
         local common = make_instance("Folder", mods); common.Name = "Common"
-        local consts = make_instance("ModuleScript", common); consts.Name = "Constants"
+        local consts = make_instance("ModuleScript", common); consts.Name = "Constants"; consts.Source = "return {}"
         local consts_mod = setfenv(function() return {} end, setmetatable({ script = consts }, { __index = _G }))
+        function require(mod)
+            if mod == consts then return consts_mod() end
+            local bc = getscriptbytecode and getscriptbytecode(mod)
+            if type(bc) == "string" and #bc > 0 and type(__alterror_load_bytecode) == "function" then
+                local fn = __alterror_load_bytecode(bc, "@require", mod)
+                if type(fn) == "function" then return fn() end
+            end
+            return {}
+        end
         local players = make_instance("Players", game)
         local lp = make_instance("Player", players); lp.Name = "LocalPlayer"
         players.LocalPlayer = lp
         local char = make_instance("Model", game); char.Name = "Character"
         lp.Character = char
         local head = make_instance("Part", char); head.Name = "Head"
-        local anim = make_instance("LocalScript", char); anim.Name = "Animate"
+        local anim = make_instance("LocalScript", char); anim.Name = "Animate"; anim.Source = "-- animate"
         local rs = make_instance("RunService", game)
         local render_sig = make_sig()
         local raw_rs = get_raw(rs)
@@ -3563,12 +3596,18 @@ int main(int argc, char** argv) {
             local inact_all = debug.getprotos(proto_holder)
             assert(pcall(inact_1) == false, "inactive proto from getproto should error when called")
             assert(pcall(inact_all[1]) == false, "inactive proto from getprotos should error when called")
+            assert(debug.getconstant(inact_1, 1) == "unc-proto-check", "debug.getconstant failed on inactive proto")
+            assert(debug.getconstants(inact_all[1])[1] == "unc-proto-check", "debug.getconstants failed on inactive proto")
+            assert(type(debug.getinfo(inact_1).name) == "string", "debug.getinfo failed on inactive proto")
+            assert(type(decompile(inact_1)) == "string" and #decompile(inact_1) > 10, "decompile failed on inactive proto")
 
             local function nan_target(x)
                 if x == 0/0 then return true end
                 return false
             end
-            assert(filtergc("function", { Constants = { 0/0 }, IgnoreExecutor = false }, true) == nan_target,
+            local zero = getthreadidentity() - getthreadidentity()
+            local nan_q = zero / zero
+            assert(filtergc("function", { Constants = { nan_q }, IgnoreExecutor = false }, true) == nan_target,
                 "filtergc failed to match NaN constant")
 
             local co_stack = coroutine.create(function(a)
@@ -3745,8 +3784,8 @@ int main(int argc, char** argv) {
         "getscriptbytecode",
         "crypt.base64encode", "crypt.base64decode", "crypt.encrypt", "crypt.decrypt",
         "crypt.generatebytes", "crypt.generatekey", "crypt.hash",
-        "debug.getconstant", "debug.getconstants", "debug.getinfo", "debug.getproto",
-        "debug.getprotos", "debug.getupvalue", "debug.getupvalues",
+        "debug.getconstant", "debug.getconstants", "debug.getinfo",
+        "debug.getupvalue", "debug.getupvalues",
         "debug.setconstant", "debug.setstack", "debug.setupvalue",
         "readfile", "listfiles", "writefile", "makefolder", "appendfile",
         "isfile", "isfolder", "delfolder", "delfile", "loadfile",

@@ -46,9 +46,9 @@ namespace reflection {
     inline constexpr size_t    arg_base_type    = 0x08;      // const TypeDescriptor*
     inline constexpr size_t    arg_obj_type     = 0x10;      // const ClassDescriptor* / ObjectType*
     inline constexpr uintptr_t type_bool        = 0x147ee78; // Reflection::Type::singleton<bool>()
-    inline constexpr uintptr_t type_int64       = 0x147ef48; // Reflection::Type::singleton<int64_t>()
+    inline constexpr uintptr_t type_float       = 0x147ef48; // Reflection::Type::singleton<float>()
     inline constexpr uintptr_t type_int         = 0x147f018; // Reflection::Type::singleton<int>()
-    inline constexpr uintptr_t type_float       = 0x147f0e8; // Reflection::Type::singleton<float>()
+    inline constexpr uintptr_t type_int64       = 0x147f0e8; // Reflection::Type::singleton<int64_t>()
     inline constexpr uintptr_t type_double      = 0x147f1b8; // Reflection::Type::singleton<double>()
     inline constexpr uintptr_t text_end         = 0x5e64000;
     inline constexpr uintptr_t data_const_start = 0x5e64000;
@@ -217,6 +217,9 @@ namespace instance_cache {
 
 namespace signal_rep {
     inline constexpr uintptr_t lua_to_variant         = 0x23754b4; // bool(lua_State*, int idx, Variant* out, int allow_table)
+    inline constexpr uintptr_t vh_int                 = 0x353e4;   // Variant::ValueHolder<int>* singleton()
+    inline constexpr uintptr_t vh_int64               = 0x9bae4;   // Variant::ValueHolder<int64_t>* singleton()
+    inline constexpr uintptr_t vh_float               = 0xd35d4;   // Variant::ValueHolder<float>* singleton()
     inline constexpr uintptr_t event_args_build       = 0x35430;   // void(void* ea[3], Variant* begin, Variant* end, size_t count)
     inline constexpr uintptr_t event_args_destroy     = 0x34834;   // void(void** ea_ptr)
     inline constexpr uintptr_t event_vec_clear        = 0x34874;   // void(FakeVec* v, Variant* begin)

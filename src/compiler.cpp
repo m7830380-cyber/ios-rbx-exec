@@ -118,10 +118,14 @@ bool encode_roblox_opcodes(std::string& bc) noexcept {
 } // namespace
 
 bool compile_luau(const std::string& source, std::string& out_or_err) {
+    static const char* const kMutableGlobals[] = {
+        "Game", "Workspace", "game", "plugin", "script", "shared", "workspace", "_G", nullptr
+    };
     Luau::CompileOptions opts;
     opts.optimizationLevel = 1;
     opts.debugLevel = 1;
     opts.typeInfoLevel = 0;
+    opts.mutableGlobals = kMutableGlobals;
 
     std::string bc = Luau::compile(source, opts);
     if (bc.empty()) {

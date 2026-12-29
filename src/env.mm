@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -199,6 +200,8 @@ constexpr const char* kRegClosures = "__alterror_closures";
 constexpr const char* kRegOurThreads = "__alterror_our_threads";
 constexpr const char* kRegHooks    = "__alterror_hooks";
 constexpr const char* kRegOrigHooks= "__alterror_orig_hooks";
+constexpr const char* kRegInertProto     = "__alterror_inert_proto";
+constexpr const char* kRegInactiveProtos = "__alterror_inactive_protos";
 constexpr const char* kRegYieldCont        = "__alterror_reg_yield_cont";
 constexpr const char* kRegHttpGetFn        = "__alterror_reg_httpget_fn";
 constexpr const char* kRegHttpPostFn       = "__alterror_reg_httppost_fn";
@@ -635,6 +638,38 @@ void register_fn(lua_State* L, int tbl_idx, const char* name, lua_CFunction fn) 
 // Core Environment & Identity
 // ---------------------------------------------------------------------------
 
+void populate_renv_global_refs(lua_State* L, int renv_idx) {
+    if (!g_api.push_lua_ref || !g_api.get_global_state_ptr) return;
+    const uintptr_t gs = reinterpret_cast<uintptr_t>(g_api.get_global_state_ptr(L));
+    if (!gs) return;
+    const int abs_renv = (renv_idx < 0 && renv_idx > LUA_REGISTRYINDEX)
+                             ? (g_api.gettop(L) + renv_idx + 1)
+                             : renv_idx;
+    const int was_ro = g_api.getreadonly ? g_api.getreadonly(L, abs_renv) : 0;
+    if (g_api.setreadonly && was_ro) g_api.setreadonly(L, abs_renv, 0);
+
+    auto sync_ref = [&](size_t ref_off, const char* key, bool force_replace_self) {
+        g_api.push_lua_ref(reinterpret_cast<const void*>(gs + ref_off), L);
+        if (g_api.type(L, -1) == LUA_TTABLE) {
+            g_api.setfield(L, abs_renv, key);
+            return;
+        }
+        pop(L, 1);
+        g_api.rawgetfield(L, abs_renv, key);
+        const bool need_fallback = (g_api.type(L, -1) != LUA_TTABLE) ||
+                                   (force_replace_self && g_api.rawequal(L, -1, abs_renv));
+        pop(L, 1);
+        if (need_fallback) {
+            g_api.createtable(L, 0, 0);
+            g_api.setfield(L, abs_renv, key);
+        }
+    };
+    sync_ref(rbx::offsets::actor::gs_g_ref, "_G", true);
+    sync_ref(rbx::offsets::actor::gs_shared_ref, "shared", false);
+
+    if (g_api.setreadonly && was_ro) g_api.setreadonly(L, abs_renv, 1);
+}
+
 int l_getgenv(lua_State* L) {
     g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegGenv);
     return 1;
@@ -645,6 +680,13 @@ int l_getrenv(lua_State* L) {
     if (g_api.type(L, -1) != LUA_TTABLE) {
         pop(L, 1);
         g_api.pushvalue(L, LUA_GLOBALSINDEX);
+    }
+    const int renv_abs = g_api.gettop(L);
+    g_api.rawgetfield(L, renv_abs, "_G");
+    const bool bad_g = (g_api.type(L, -1) != LUA_TTABLE) || g_api.rawequal(L, -1, renv_abs);
+    pop(L, 1);
+    if (bad_g) {
+        populate_renv_global_refs(L, renv_abs);
     }
     return 1;
 }
@@ -709,6 +751,20 @@ int l_setthreadidentity(lua_State* L) {
                 g_api.base + rbx::offsets::identity::cap_table);
             *reinterpret_cast<uint64_t*>(es + rbx::offsets::extraspace::capabilities) =
                 (id >= 8) ? rbx::offsets::identity::executor_caps : cap_tbl[id - 1];
+        }
+    }
+    return 0;
+}
+
+int l_set_raw_identity(lua_State* L) {
+    const int32_t id = g_api.tointegerx(L, 1, nullptr);
+    const uintptr_t es = *reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(L) + rbx::offsets::extraspace::lua_state_off);
+    if (es) {
+        *reinterpret_cast<int32_t*>(es + rbx::offsets::extraspace::identity) = id;
+        auto* caps = reinterpret_cast<uint64_t*>(es + rbx::offsets::extraspace::capabilities);
+        if ((*caps & 0x800ULL) == 0) {
+            *caps |= rbx::offsets::identity::executor_caps;
         }
     }
     return 0;
@@ -993,7 +1049,11 @@ void maybe_disable_udatadirect_for_hooked_cfunc(lua_State* L, lua_CFunction fn);
 
 int l_hookfunction(lua_State* L) {
     set_last_api_breadcrumb("hookfunction");
-    if (g_api.type(L, 1) != LUA_TFUNCTION || g_api.type(L, 2) != LUA_TFUNCTION) {
+    if (g_api.gettop(L) < 2 || g_api.type(L, 1) != LUA_TFUNCTION || g_api.type(L, 2) != LUA_TFUNCTION) {
+        if (g_api.error) {
+            g_api.pushstring(L, "expected two functions for hookfunction");
+            g_api.error(L);
+        }
         g_api.pushnil(L);
         return 1;
     }
@@ -2043,11 +2103,108 @@ int l_install_signal_c_hooks(lua_State* L) {
 // Debug Library (upvalues, constants, protos, stack)
 // ---------------------------------------------------------------------------
 
+const uint8_t* unwrap_inactive_proto_closure(lua_State* L, int idx) {
+    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, idx));
+    if (!cl) return nullptr;
+    const int abs_idx = (idx < 0 && idx > LUA_REGISTRYINDEX) ? (g_api.gettop(L) + idx + 1) : idx;
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegInactiveProtos);
+    if (g_api.type(L, -1) == LUA_TTABLE) {
+        g_api.pushvalue(L, abs_idx);
+        g_api.rawget(L, -2);
+        if (g_api.type(L, -1) == LUA_TFUNCTION) {
+            const auto* real_cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, -1));
+            pop(L, 2);
+            if (real_cl) return real_cl;
+        } else {
+            pop(L, 1);
+        }
+    }
+    pop(L, 1);
+    return cl;
+}
+
+bool push_unwrapped_inactive_closure(lua_State* L, int idx) {
+    const int abs_idx = (idx < 0 && idx > LUA_REGISTRYINDEX) ? (g_api.gettop(L) + idx + 1) : idx;
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegInactiveProtos);
+    if (g_api.type(L, -1) == LUA_TTABLE) {
+        g_api.pushvalue(L, abs_idx);
+        g_api.rawget(L, -2);
+        if (g_api.type(L, -1) == LUA_TFUNCTION) {
+            g_api.remove(L, -2);
+            return true;
+        }
+        pop(L, 1);
+    }
+    pop(L, 1);
+    g_api.pushvalue(L, abs_idx);
+    return false;
+}
+
+void* get_or_create_inert_proto(lua_State* L) {
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegInertProto);
+    if (g_api.type(L, -1) == LUA_TFUNCTION && !g_api.iscfunction(L, -1)) {
+        const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, -1));
+        void* proto = cl ? *reinterpret_cast<void* const*>(cl + rbx_struct::cl_l_p) : nullptr;
+        pop(L, 1);
+        if (proto) return proto;
+    } else {
+        pop(L, 1);
+    }
+
+    std::string bc;
+    if (!compile_luau("error('cannot call an inactive proto')", bc)) return nullptr;
+    if (alterror::load_luau_bytecode(g_api.base, L, "@inactive_proto", bc.data(), bc.size()) != 0) {
+        pop(L, 1);
+        return nullptr;
+    }
+    if (g_api.type(L, -1) != LUA_TFUNCTION || g_api.iscfunction(L, -1)) {
+        pop(L, 1);
+        return nullptr;
+    }
+    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, -1));
+    void* proto = cl ? *reinterpret_cast<void* const*>(cl + rbx_struct::cl_l_p) : nullptr;
+    if (proto) {
+        alterror::set_proto_caps_recursive(proto);
+    }
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegGenv);
+    if (g_api.type(L, -1) == LUA_TTABLE) {
+        g_api.setfenv(L, -2);
+    } else {
+        pop(L, 1);
+    }
+    g_api.rawsetfield(L, LUA_REGISTRYINDEX, kRegInertProto);
+    return proto;
+}
+
+void push_inactive_proto_closure(lua_State* L, void* env, void* sub_proto) {
+    const uint8_t nups = *reinterpret_cast<const uint8_t*>(
+        reinterpret_cast<uintptr_t>(sub_proto) + rbx_struct::proto_nups);
+    void* real_cl = g_api.newlclosure(L, nups, env, sub_proto);
+    void* inert_proto = get_or_create_inert_proto(L);
+    if (!inert_proto) {
+        push_gc_closure(L, real_cl);
+        return;
+    }
+    void* inert_cl = g_api.newlclosure(L, 0, env, inert_proto);
+    push_gc_closure(L, inert_cl);
+    g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegInactiveProtos);
+    if (g_api.type(L, -1) == LUA_TTABLE) {
+        g_api.pushvalue(L, -2);
+        push_gc_closure(L, real_cl);
+        g_api.rawset(L, -3);
+    }
+    pop(L, 1);
+}
+
 int l_debug_getupvalue(lua_State* L) {
     const int idx = g_api.tointegerx(L, 2, nullptr);
-    const char* name = g_api.getupvalue(L, 1, idx);
+    push_unwrapped_inactive_closure(L, 1);
+    const char* name = g_api.getupvalue(L, -1, idx);
     if (!name) {
+        pop(L, 1);
         g_api.pushnil(L);
+    } else {
+        g_api.remove(L, -2);
     }
     return 1;
 }
@@ -2069,27 +2226,32 @@ int l_debug_setupvalue(lua_State* L) {
         }
         return 0;
     }
+    push_unwrapped_inactive_closure(L, 1);
     g_api.pushvalue(L, 3);
-    const char* name = g_api.setupvalue(L, 1, idx);
+    const char* name = g_api.setupvalue(L, -2, idx);
     if (!name) {
-        pop(L, 1);
+        pop(L, 2);
         if (g_api.error) {
             g_api.pushstring(L, "upvalue index out of range");
             g_api.error(L);
         }
         return 0;
     }
+    pop(L, 1);
     g_api.pushstring(L, name);
     return 1;
 }
 
 int l_debug_getupvalues(lua_State* L) {
     g_api.createtable(L, 0, 0);
+    push_unwrapped_inactive_closure(L, 1);
+    const int fn_idx = g_api.gettop(L);
     for (int i = 1; ; ++i) {
-        const char* name = g_api.getupvalue(L, 1, i);
+        const char* name = g_api.getupvalue(L, fn_idx, i);
         if (!name) break;
-        g_api.rawseti(L, -2, i);
+        g_api.rawseti(L, -3, i);
     }
+    pop(L, 1);
     return 1;
 }
 
@@ -2105,7 +2267,7 @@ int l_debug_getconstant(lua_State* L) {
         }
         return 0;
     }
-    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    const auto* cl = unwrap_inactive_proto_closure(L, 1);
     const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
     int isnum = 0;
     const int idx = g_api.tointegerx(L, 2, &isnum);
@@ -2137,7 +2299,7 @@ int l_debug_getconstants(lua_State* L) {
         return 0;
     }
     g_api.createtable(L, 0, 0);
-    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    const auto* cl = unwrap_inactive_proto_closure(L, 1);
     const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
     if (!proto) return 1;
     const int32_t sizek = *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizek);
@@ -2162,7 +2324,7 @@ int l_debug_setconstant(lua_State* L) {
         }
         return 0;
     }
-    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    const auto* cl = unwrap_inactive_proto_closure(L, 1);
     auto* proto = cl ? *reinterpret_cast<uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
     int isnum = 0;
     const int idx = g_api.tointegerx(L, 2, &isnum);
@@ -2261,7 +2423,7 @@ int l_debug_getproto(lua_State* L) {
         }
         return 0;
     }
-    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    const auto* cl = unwrap_inactive_proto_closure(L, 1);
     const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
     int isnum = 0;
     const int idx = g_api.tointegerx(L, 2, &isnum);
@@ -2293,10 +2455,8 @@ int l_debug_getproto(lua_State* L) {
         }
         return 1;
     }
-    const uint8_t nups = *reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(sub) + rbx_struct::proto_nups);
     void* env = *reinterpret_cast<void* const*>(cl + rbx_struct::cl_env);
-    void* sub_cl = g_api.newlclosure(L, nups, env, sub);
-    push_gc_closure(L, sub_cl);
+    push_inactive_proto_closure(L, env, sub);
     return 1;
 }
 
@@ -2309,7 +2469,7 @@ int l_debug_getprotos(lua_State* L) {
         return 0;
     }
     g_api.createtable(L, 0, 0);
-    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    const auto* cl = unwrap_inactive_proto_closure(L, 1);
     const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
     if (!proto) return 1;
     const int32_t sizep = *reinterpret_cast<const int32_t*>(proto + rbx_struct::proto_sizep);
@@ -2317,10 +2477,7 @@ int l_debug_getprotos(lua_State* L) {
     if (!p_arr || sizep <= 0) return 1;
     void* env = *reinterpret_cast<void* const*>(cl + rbx_struct::cl_env);
     for (int32_t i = 0; i < sizep; ++i) {
-        void* sub = p_arr[i];
-        const uint8_t nups = *reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(sub) + rbx_struct::proto_nups);
-        void* sub_cl = g_api.newlclosure(L, nups, env, sub);
-        push_gc_closure(L, sub_cl);
+        push_inactive_proto_closure(L, env, p_arr[i]);
         g_api.rawseti(L, -2, i + 1);
     }
     return 1;
@@ -2338,17 +2495,28 @@ uintptr_t find_ci_at_level(lua_State* L, int level) {
 }
 
 int l_debug_getstack(lua_State* L) {
-    const int level = g_api.tointegerx(L, 1, nullptr);
-    const uintptr_t target_ci = find_ci_at_level(L, level);
+    lua_State* target_L = L;
+    int arg_base = 1;
+    if (g_api.type(L, 1) == LUA_TTHREAD) {
+        const uint8_t* tv = stack_tvalue_at(L, 1);
+        target_L = tv ? *reinterpret_cast<lua_State* const*>(tv) : nullptr;
+        arg_base = 2;
+        if (!target_L) {
+            g_api.pushnil(L);
+            return 1;
+        }
+    }
+    const int level = g_api.tointegerx(L, arg_base, nullptr);
+    const uintptr_t target_ci = find_ci_at_level(target_L, level);
     if (!target_ci) {
         g_api.pushnil(L);
         return 1;
     }
     const uintptr_t ci = *reinterpret_cast<const uintptr_t*>(
-        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_ci);
+        reinterpret_cast<uintptr_t>(target_L) + rbx_struct::state_ci);
     const uint8_t* frame_base = *reinterpret_cast<const uint8_t* const*>(target_ci + rbx_struct::ci_base);
     const uint8_t* frame_top = (target_ci == ci)
-        ? *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<uintptr_t>(L) + rbx_struct::state_top)
+        ? *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<uintptr_t>(target_L) + rbx_struct::state_top)
         : *reinterpret_cast<const uint8_t* const*>(target_ci + rbx_struct::ci_top);
     if (!frame_base || !frame_top || frame_top < frame_base) {
         g_api.pushnil(L);
@@ -2357,8 +2525,8 @@ int l_debug_getstack(lua_State* L) {
     size_t count = static_cast<size_t>((frame_top - frame_base) / rbx_struct::tvalue_size);
     if (count > 255) count = 255;
 
-    if (g_api.gettop(L) >= 2 && g_api.isnumber(L, 2)) {
-        const int idx = g_api.tointegerx(L, 2, nullptr);
+    if (g_api.gettop(L) >= arg_base + 1 && g_api.isnumber(L, arg_base + 1)) {
+        const int idx = g_api.tointegerx(L, arg_base + 1, nullptr);
         if (idx < 1 || static_cast<size_t>(idx) > count) {
             g_api.pushnil(L);
             return 1;
@@ -2376,17 +2544,25 @@ int l_debug_getstack(lua_State* L) {
 }
 
 int l_debug_setstack(lua_State* L) {
-    const int level = g_api.tointegerx(L, 1, nullptr);
-    const int idx = g_api.tointegerx(L, 2, nullptr);
-    const uint8_t* src_tv = stack_tvalue_at(L, 3);
-    const uintptr_t target_ci = find_ci_at_level(L, level);
+    lua_State* target_L = L;
+    int arg_base = 1;
+    if (g_api.type(L, 1) == LUA_TTHREAD) {
+        const uint8_t* tv = stack_tvalue_at(L, 1);
+        target_L = tv ? *reinterpret_cast<lua_State* const*>(tv) : nullptr;
+        arg_base = 2;
+        if (!target_L) return 0;
+    }
+    const int level = g_api.tointegerx(L, arg_base, nullptr);
+    const int idx = g_api.tointegerx(L, arg_base + 1, nullptr);
+    const uint8_t* src_tv = stack_tvalue_at(L, arg_base + 2);
+    const uintptr_t target_ci = find_ci_at_level(target_L, level);
     if (!target_ci || !src_tv || idx < 1) return 0;
 
     const uintptr_t ci = *reinterpret_cast<const uintptr_t*>(
-        reinterpret_cast<uintptr_t>(L) + rbx_struct::state_ci);
+        reinterpret_cast<uintptr_t>(target_L) + rbx_struct::state_ci);
     uint8_t* frame_base = *reinterpret_cast<uint8_t* const*>(target_ci + rbx_struct::ci_base);
     const uint8_t* frame_top = (target_ci == ci)
-        ? *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<uintptr_t>(L) + rbx_struct::state_top)
+        ? *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<uintptr_t>(target_L) + rbx_struct::state_top)
         : *reinterpret_cast<const uint8_t* const*>(target_ci + rbx_struct::ci_top);
     if (!frame_base || !frame_top || frame_top < frame_base) return 0;
     size_t count = static_cast<size_t>((frame_top - frame_base) / rbx_struct::tvalue_size);
@@ -2395,6 +2571,10 @@ int l_debug_setstack(lua_State* L) {
 
     std::memcpy(frame_base + static_cast<size_t>(idx - 1) * rbx_struct::tvalue_size,
                 src_tv, rbx_struct::tvalue_size);
+    const int32_t tt = *reinterpret_cast<const int32_t*>(src_tv + rbx_struct::tvalue_tt_off);
+    if (tt >= LUA_TSTRING) {
+        gc_barrier(L, target_L, *reinterpret_cast<void* const*>(src_tv));
+    }
     return 0;
 }
 
@@ -2472,6 +2652,16 @@ int l_getgc(lua_State* L) {
 std::string to_hex(const uint8_t* data, size_t len);
 void sha384_update_proto(CC_SHA512_CTX* ctx, const uint8_t* proto);
 
+bool rawequal_nan_aware(lua_State* L, int idx1, int idx2) {
+    if (g_api.rawequal(L, idx1, idx2)) return true;
+    if (g_api.type(L, idx1) == LUA_TNUMBER && g_api.type(L, idx2) == LUA_TNUMBER) {
+        const double a = g_api.tonumberx(L, idx1, nullptr);
+        const double b = g_api.tonumberx(L, idx2, nullptr);
+        return std::isnan(a) && std::isnan(b);
+    }
+    return false;
+}
+
 int l_filtergc(lua_State* L) {
     set_last_api_breadcrumb("filtergc");
     const std::string kind = to_std_string(L, 1);
@@ -2538,7 +2728,7 @@ int l_filtergc(lua_State* L) {
                         bool found_val = false;
                         g_api.pushnil(L);
                         while (g_api.next(L, -5) != 0) {
-                            if (g_api.rawequal(L, -1, -3)) {
+                            if (rawequal_nan_aware(L, -1, -3)) {
                                 found_val = true;
                                 pop(L, 2);
                                 break;
@@ -2564,7 +2754,7 @@ int l_filtergc(lua_State* L) {
                     while (g_api.next(L, -2) != 0) {
                         g_api.pushvalue(L, -2);
                         g_api.rawget(L, -5);
-                        if (!g_api.rawequal(L, -1, -2)) {
+                        if (!rawequal_nan_aware(L, -1, -2)) {
                             match = false;
                             pop(L, 3);
                             break;
@@ -2663,7 +2853,7 @@ int l_filtergc(lua_State* L) {
                             if (k && sizek > 0) {
                                 for (int32_t i = 0; i < sizek; ++i) {
                                     push_raw_tvalue(L, k + static_cast<size_t>(i) * rbx_struct::tvalue_size);
-                                    if (g_api.rawequal(L, -1, -2)) {
+                                    if (rawequal_nan_aware(L, -1, -2)) {
                                         found_k = true;
                                         pop(L, 1);
                                         break;
@@ -2690,7 +2880,7 @@ int l_filtergc(lua_State* L) {
                         bool found_u = false;
                         for (int u = 1; ; ++u) {
                             if (!g_api.getupvalue(L, -4, u)) break;
-                            if (g_api.rawequal(L, -1, -2)) {
+                            if (rawequal_nan_aware(L, -1, -2)) {
                                 found_u = true;
                                 pop(L, 1);
                                 break;
@@ -4174,7 +4364,7 @@ int l_getfunctionhash(lua_State* L) {
         g_api.pushnil(L);
         return 1;
     }
-    const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+    const auto* cl = unwrap_inactive_proto_closure(L, 1);
     const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
     if (!proto) {
         g_api.pushnil(L);
@@ -5220,21 +5410,28 @@ int l_replicatesignal(lua_State* L) {
                 if (!obj_type && base_type &&
                     (reinterpret_cast<uintptr_t>(base_type) & (sizeof(uintptr_t) - 1)) == 0 &&
                     get_descriptor_rtti_name(base_type)) {
+                    using ValueHolderFn = void* (*)();
                     const std::string tname = safe_descriptor_name(base_type);
                     const double num = g_api.tonumberx(L, 2 + i, nullptr);
                     if (tname == "int") {
                         const int32_t v = static_cast<int32_t>(num);
+                        void* vh = resolve<ValueHolderFn>(g_api.base, rbx::offsets::signal_rep::vh_int)();
                         std::memcpy(vars[static_cast<size_t>(i)].bytes, &base_type, sizeof(base_type));
+                        std::memcpy(vars[static_cast<size_t>(i)].bytes + 0x08, &vh, sizeof(vh));
                         std::memcpy(vars[static_cast<size_t>(i)].bytes + 0x10, &v, sizeof(v));
                         converted = true;
                     } else if (tname == "int64") {
                         const int64_t v = static_cast<int64_t>(num);
+                        void* vh = resolve<ValueHolderFn>(g_api.base, rbx::offsets::signal_rep::vh_int64)();
                         std::memcpy(vars[static_cast<size_t>(i)].bytes, &base_type, sizeof(base_type));
+                        std::memcpy(vars[static_cast<size_t>(i)].bytes + 0x08, &vh, sizeof(vh));
                         std::memcpy(vars[static_cast<size_t>(i)].bytes + 0x10, &v, sizeof(v));
                         converted = true;
                     } else if (tname == "float") {
                         const float v = static_cast<float>(num);
+                        void* vh = resolve<ValueHolderFn>(g_api.base, rbx::offsets::signal_rep::vh_float)();
                         std::memcpy(vars[static_cast<size_t>(i)].bytes, &base_type, sizeof(base_type));
+                        std::memcpy(vars[static_cast<size_t>(i)].bytes + 0x08, &vh, sizeof(vh));
                         std::memcpy(vars[static_cast<size_t>(i)].bytes + 0x10, &v, sizeof(v));
                         converted = true;
                     }
@@ -5518,7 +5715,7 @@ int l_decompile(lua_State* L) {
             g_api.pushstring(L, "-- C closure\n");
             return 1;
         }
-        const auto* cl = reinterpret_cast<const uint8_t*>(g_api.topointer(L, 1));
+        const auto* cl = unwrap_inactive_proto_closure(L, 1);
         const auto* proto = cl ? *reinterpret_cast<const uint8_t* const*>(cl + rbx_struct::cl_l_p) : nullptr;
         if (!proto) {
             g_api.pushstring(L, "-- Missing function prototype\n");
@@ -6186,32 +6383,15 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     g_api.createtable(L_vm, 0, 0);
     g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegOrigHooks);
 
-    // 2. Populate _G and shared on Game VM globals (base L_vm->gt lacks them before per-script setup)
-    if (g_api.push_lua_ref && g_api.get_global_state_ptr) {
-        if (const uintptr_t gs = reinterpret_cast<uintptr_t>(g_api.get_global_state_ptr(L_vm))) {
-            const int was_ro = g_api.getreadonly ? g_api.getreadonly(L_vm, LUA_GLOBALSINDEX) : 0;
-            if (g_api.setreadonly && was_ro) g_api.setreadonly(L_vm, LUA_GLOBALSINDEX, 0);
+    g_api.createtable(L_vm, 0, 0);
+    g_api.createtable(L_vm, 0, 1);
+    g_api.pushstring(L_vm, "k");
+    g_api.setfield(L_vm, -2, "__mode");
+    g_api.setmetatable(L_vm, -2);
+    g_api.rawsetfield(L_vm, LUA_REGISTRYINDEX, kRegInactiveProtos);
 
-            auto populate_global_ref = [&](size_t ref_off, const char* key) {
-                g_api.rawgetfield(L_vm, LUA_GLOBALSINDEX, key);
-                const bool missing = (g_api.type(L_vm, -1) == LUA_TNIL);
-                pop(L_vm, 1);
-                if (!missing) return;
-                g_api.push_lua_ref(reinterpret_cast<const void*>(gs + ref_off), L_vm);
-                if (g_api.type(L_vm, -1) == LUA_TTABLE) {
-                    g_api.setfield(L_vm, LUA_GLOBALSINDEX, key);
-                } else {
-                    pop(L_vm, 1);
-                    g_api.createtable(L_vm, 0, 0);
-                    g_api.setfield(L_vm, LUA_GLOBALSINDEX, key);
-                }
-            };
-            populate_global_ref(rbx::offsets::actor::gs_g_ref, "_G");
-            populate_global_ref(rbx::offsets::actor::gs_shared_ref, "shared");
-
-            if (g_api.setreadonly && was_ro) g_api.setreadonly(L_vm, LUA_GLOBALSINDEX, 1);
-        }
-    }
+    // 2. Populate real Game VM _G / shared onto L_vm->gt before saving renv
+    populate_renv_global_refs(L_vm, LUA_GLOBALSINDEX);
 
     // Save real Game VM globals as __alterror_renv
     g_api.pushvalue(L_vm, LUA_GLOBALSINDEX);
@@ -6219,6 +6399,7 @@ void install_executor_env(uintptr_t base, void* L_vm) {
 
     // 3. Create executor global table __alterror_genv with __index = __alterror_renv
     g_api.createtable(L_vm, 0, 64);
+    if (g_api.setsafeenv) g_api.setsafeenv(L_vm, -1, 0);
     g_genv_ptr.store(g_api.topointer(L_vm, -1), std::memory_order_release);
     g_api.createtable(L_vm, 0, 1);
     g_api.pushvalue(L_vm, LUA_GLOBALSINDEX);
@@ -6234,6 +6415,7 @@ void install_executor_env(uintptr_t base, void* L_vm) {
     register_fn(L_vm, -1, "checkcaller", l_checkcaller);
     register_fn(L_vm, -1, "getthreadidentity", l_getthreadidentity);
     register_fn(L_vm, -1, "setthreadidentity", l_setthreadidentity);
+    register_fn(L_vm, -1, "__alterror_set_raw_identity", l_set_raw_identity);
     register_fn(L_vm, -1, "isrbxactive", l_isrbxactive);
     register_fn(L_vm, -1, "isourthread", l_isourthread);
     register_fn(L_vm, -1, "getscriptfromthread", l_getscriptfromthread);

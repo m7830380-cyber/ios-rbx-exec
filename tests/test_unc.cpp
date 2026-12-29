@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -52,6 +53,8 @@ constexpr const char* kRegRenv     = "__alterror_renv";
 constexpr const char* kRegClosures = "__alterror_closures";
 constexpr const char* kRegHooks    = "__alterror_hooks";
 constexpr const char* kRegOrigHooks= "__alterror_orig_hooks";
+constexpr const char* kRegInertProto     = "__alterror_inert_proto";
+constexpr const char* kRegInactiveProtos = "__alterror_inactive_protos";
 
 struct TaskItem {
     int ref = LUA_NOREF;
@@ -516,9 +519,8 @@ std::string build_hook_thunk_source(uint8_t nups) {
 }
 
 int l_hookfunction(lua_State* L) {
-    if (!lua_isfunction(L, 1) || !lua_isfunction(L, 2)) {
-        lua_pushnil(L);
-        return 1;
+    if (lua_gettop(L) < 2 || !lua_isfunction(L, 1) || !lua_isfunction(L, 2)) {
+        luaL_error(L, "expected two functions for hookfunction");
     }
     Closure* old_cl = const_cast<Closure*>(static_cast<const Closure*>(lua_topointer(L, 1)));
     Closure* new_cl = const_cast<Closure*>(static_cast<const Closure*>(lua_topointer(L, 2)));
@@ -906,6 +908,40 @@ int l_filtergc(lua_State* L) {
                     if (want != (fname ? fname : "")) match = false;
                 }
                 lua_pop(L, 1);
+            if (has_opts && match) {
+                lua_getfield(L, 2, "Constants");
+                if (lua_istable(L, -1)) {
+                    if (cl->isC || !cl->l.p) {
+                        match = false;
+                    } else {
+                        const Proto* p = cl->l.p;
+                        lua_pushnil(L);
+                        while (lua_next(L, -2) != 0) {
+                            bool found_k = false;
+                            for (int i = 0; i < p->sizek; ++i) {
+                                lua_checkstack(L, 2);
+                                luaC_threadbarrier(L);
+                                setobj2s(L, L->top, &p->k[i]);
+                                incr_top(L);
+                                if (lua_rawequal(L, -1, -2) ||
+                                    (lua_type(L, -1) == LUA_TNUMBER && lua_type(L, -2) == LUA_TNUMBER &&
+                                     std::isnan(lua_tonumber(L, -1)) && std::isnan(lua_tonumber(L, -2)))) {
+                                    found_k = true;
+                                    lua_pop(L, 1);
+                                    break;
+                                }
+                                lua_pop(L, 1);
+                            }
+                            lua_pop(L, 1);
+                            if (!found_k) {
+                                match = false;
+                                lua_pop(L, 1);
+                                break;
+                            }
+                        }
+                    }
+                }
+                lua_pop(L, 1);
             }
         }
         if (match) {
@@ -996,6 +1032,68 @@ int l_getclosureenv(lua_State* L) {
     return 1;
 }
 
+const Closure* unwrap_inactive_proto_host(lua_State* L, int idx) {
+    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, idx));
+    if (!cl) return nullptr;
+    const int abs_idx = lua_absindex(L, idx);
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegInactiveProtos);
+    if (lua_istable(L, -1)) {
+        lua_pushvalue(L, abs_idx);
+        lua_rawget(L, -2);
+        if (lua_isfunction(L, -1)) {
+            const Closure* real_cl = static_cast<const Closure*>(lua_topointer(L, -1));
+            lua_pop(L, 2);
+            if (real_cl) return real_cl;
+        } else {
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+    return cl;
+}
+
+void push_inactive_proto_host(lua_State* L, LuaTable* env, Proto* sub) {
+    Closure* real_cl = luaF_newLclosure(L, sub->nups, env, sub);
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegInertProto);
+    Proto* inert_p = nullptr;
+    if (lua_isfunction(L, -1) && !lua_iscfunction(L, -1)) {
+        const Closure* icl = static_cast<const Closure*>(lua_topointer(L, -1));
+        if (icl) inert_p = icl->l.p;
+    }
+    lua_pop(L, 1);
+    if (!inert_p) {
+        std::string bc = Luau::compile("error('cannot call an inactive proto')");
+        if (luau_load(L, "@inert_proto", bc.data(), bc.size(), 0) == 0 && lua_isfunction(L, -1)) {
+            const Closure* icl = static_cast<const Closure*>(lua_topointer(L, -1));
+            if (icl && !icl->isC) inert_p = icl->l.p;
+            lua_rawsetfield(L, LUA_REGISTRYINDEX, kRegInertProto);
+        } else {
+            lua_pop(L, 1);
+        }
+    }
+    if (!inert_p) {
+        push_closure_obj(L, real_cl);
+        return;
+    }
+    Closure* inert_cl = luaF_newLclosure(L, 0, env, inert_p);
+    push_closure_obj(L, inert_cl);
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, kRegInactiveProtos);
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_newtable(L);
+        lua_pushstring(L, "k");
+        lua_setfield(L, -2, "__mode");
+        lua_setmetatable(L, -2);
+        lua_pushvalue(L, -1);
+        lua_rawsetfield(L, LUA_REGISTRYINDEX, kRegInactiveProtos);
+    }
+    lua_pushvalue(L, -2);
+    push_closure_obj(L, real_cl);
+    lua_rawset(L, -3);
+    lua_pop(L, 1);
+}
+
 int l_debug_getupvalue(lua_State* L) {
     const int idx = luaL_checkinteger(L, 2);
     if (!lua_getupvalue(L, 1, idx)) lua_pushnil(L);
@@ -1033,7 +1131,7 @@ int l_debug_getconstant(lua_State* L) {
     if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) {
         luaL_error(L, "Lua function expected");
     }
-    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+    const Closure* cl = unwrap_inactive_proto_host(L, 1);
     const int idx = luaL_checkinteger(L, 2);
     const Proto* p = cl ? cl->l.p : nullptr;
     if (!p || idx < 1 || idx > p->sizek) {
@@ -1055,7 +1153,7 @@ int l_debug_getconstants(lua_State* L) {
         luaL_error(L, "Lua function expected");
     }
     lua_newtable(L);
-    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+    const Closure* cl = unwrap_inactive_proto_host(L, 1);
     const Proto* p = cl ? cl->l.p : nullptr;
     if (!p) return 1;
     for (int i = 0; i < p->sizek; ++i) {
@@ -1074,7 +1172,7 @@ int l_debug_setconstant(lua_State* L) {
     if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) {
         luaL_error(L, "Lua function expected");
     }
-    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+    const Closure* cl = unwrap_inactive_proto_host(L, 1);
     const int idx = luaL_checkinteger(L, 2);
     Proto* p = cl ? cl->l.p : nullptr;
     if (!p || idx < 1 || idx > p->sizek || lua_gettop(L) < 3) {
@@ -1091,7 +1189,7 @@ int l_debug_getproto(lua_State* L) {
     if (!lua_isfunction(L, 1) || lua_iscfunction(L, 1)) {
         luaL_error(L, "Lua function expected");
     }
-    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+    const Closure* cl = unwrap_inactive_proto_host(L, 1);
     const int idx = luaL_checkinteger(L, 2);
     const Proto* p = cl ? cl->l.p : nullptr;
     if (!p || idx < 1 || idx > p->sizep) {
@@ -1118,8 +1216,7 @@ int l_debug_getproto(lua_State* L) {
         L->global->GCthreshold = saved_thresh;
         return 1;
     }
-    Closure* sub_cl = luaF_newLclosure(L, sub->nups, cl->env, sub);
-    push_closure_obj(L, sub_cl);
+    push_inactive_proto_host(L, cl->env, sub);
     return 1;
 }
 
@@ -1128,30 +1225,38 @@ int l_debug_getprotos(lua_State* L) {
         luaL_error(L, "Lua function expected");
     }
     lua_newtable(L);
-    const Closure* cl = static_cast<const Closure*>(lua_topointer(L, 1));
+    const Closure* cl = unwrap_inactive_proto_host(L, 1);
     const Proto* p = cl ? cl->l.p : nullptr;
     if (!p) return 1;
     for (int i = 0; i < p->sizep; ++i) {
-        Proto* sub = p->p[i];
-        Closure* sub_cl = luaF_newLclosure(L, sub->nups, cl->env, sub);
-        push_closure_obj(L, sub_cl);
+        push_inactive_proto_host(L, cl->env, p->p[i]);
         lua_rawseti(L, -2, i + 1);
     }
     return 1;
 }
 
 int l_debug_getstack(lua_State* L) {
-    const int level = luaL_checkinteger(L, 1);
-    if (level < 0 || level >= static_cast<int>(L->ci - L->base_ci)) {
+    lua_State* target_L = L;
+    int arg_base = 1;
+    if (lua_type(L, 1) == LUA_TTHREAD) {
+        target_L = lua_tothread(L, 1);
+        arg_base = 2;
+        if (!target_L) {
+            lua_pushnil(L);
+            return 1;
+        }
+    }
+    const int level = luaL_checkinteger(L, arg_base);
+    if (level < 0 || level >= static_cast<int>(target_L->ci - target_L->base_ci)) {
         lua_pushnil(L);
         return 1;
     }
-    CallInfo* target = L->ci - level;
+    CallInfo* target = target_L->ci - level;
     StkId base = target->base;
-    StkId top = (target == L->ci) ? L->top : target->top;
+    StkId top = (target == target_L->ci) ? target_L->top : target->top;
     int count = static_cast<int>(top - base);
-    if (lua_gettop(L) >= 2 && lua_isnumber(L, 2)) {
-        const int idx = luaL_checkinteger(L, 2);
+    if (lua_gettop(L) >= arg_base + 1 && lua_isnumber(L, arg_base + 1)) {
+        const int idx = luaL_checkinteger(L, arg_base + 1);
         if (idx < 1 || idx > count) {
             lua_pushnil(L);
             return 1;
@@ -1174,16 +1279,23 @@ int l_debug_getstack(lua_State* L) {
 }
 
 int l_debug_setstack(lua_State* L) {
-    const int level = luaL_checkinteger(L, 1);
-    const int idx = luaL_checkinteger(L, 2);
-    if (level < 0 || level >= static_cast<int>(L->ci - L->base_ci) || lua_gettop(L) < 3) return 0;
-    CallInfo* target = L->ci - level;
+    lua_State* target_L = L;
+    int arg_base = 1;
+    if (lua_type(L, 1) == LUA_TTHREAD) {
+        target_L = lua_tothread(L, 1);
+        arg_base = 2;
+        if (!target_L) return 0;
+    }
+    const int level = luaL_checkinteger(L, arg_base);
+    const int idx = luaL_checkinteger(L, arg_base + 1);
+    if (level < 0 || level >= static_cast<int>(target_L->ci - target_L->base_ci) || lua_gettop(L) < arg_base + 2) return 0;
+    CallInfo* target = target_L->ci - level;
     StkId base = target->base;
-    StkId top = (target == L->ci) ? L->top : target->top;
+    StkId top = (target == target_L->ci) ? target_L->top : target->top;
     const int count = static_cast<int>(top - base);
     if (idx < 1 || idx > count) return 0;
-    luaC_threadbarrier(L);
-    setobj(L, base + (idx - 1), luaA_toobject(L, 3));
+    luaC_threadbarrier(target_L);
+    setobj(target_L, base + (idx - 1), luaA_toobject(L, arg_base + 2));
     return 0;
 }
 
@@ -2274,8 +2386,19 @@ int l_task_wait(lua_State* L) {
 }
 
 int l_getscriptbytecode(lua_State* L) {
-    static const char kDummyBc[] = "\x01\x00alterror_bytecode";
-    lua_pushlstring(L, kDummyBc, sizeof(kDummyBc) - 1);
+    if (lua_type(L, 1) != LUA_TUSERDATA) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_getfield(L, 1, "Parent");
+    const bool has_parent = !lua_isnil(L, -1);
+    lua_pop(L, 1);
+    if (!has_parent) {
+        lua_pushnil(L);
+        return 1;
+    }
+    static const std::string kMockBc = Luau::compile("return nil");
+    lua_pushlstring(L, kMockBc.data(), kMockBc.size());
     return 1;
 }
 
@@ -3065,6 +3188,7 @@ int main(int argc, char** argv) {
     reg_fn(L, -1, "cloneref", l_cloneref);
     reg_fn(L, -1, "compareinstances", l_compareinstances);
     reg_fn(L, -1, "getcustomasset", l_getcustomasset);
+    reg_fn(L, -1, "__alterror_getscriptbytecode_raw", l_getscriptbytecode);
     reg_fn(L, -1, "getscriptbytecode", l_getscriptbytecode);
     reg_fn(L, -1, "dumpstring", l_getscriptbytecode);
     reg_fn(L, -1, "decompile", l_decompile_host);
@@ -3422,6 +3546,46 @@ int main(int argc, char** argv) {
             local bindable = Instance.new("BindableEvent")
             assert(pcall(replicatesignal, bindable.Event) == false, "replicatesignal should error on non-replicable BindableEvent.Event")
             bindable:Destroy()
+
+            -- hookfunction single-arg error, firesignal invalid arg error, inactive proto non-callability,
+            -- foreign thread debug.getstack/setstack, filtergc NaN constant, and nil-parented getscripts
+            assert(pcall(hookfunction, function() end) == false, "hookfunction should error with one argument")
+            assert(pcall(firesignal, workspace) == false, "firesignal should error on non-signal Instance")
+
+            local function proto_holder()
+                local function inner_fn() return "unc-proto-check" end
+                return inner_fn
+            end
+            local inact_1 = debug.getproto(proto_holder, 1)
+            local inact_all = debug.getprotos(proto_holder)
+            assert(pcall(inact_1) == false, "inactive proto from getproto should error when called")
+            assert(pcall(inact_all[1]) == false, "inactive proto from getprotos should error when called")
+
+            local function nan_target(x)
+                if x == 0/0 then return true end
+                return false
+            end
+            assert(filtergc("function", { Constants = { 0/0 }, IgnoreExecutor = false }, true) == nan_target,
+                "filtergc failed to match NaN constant")
+
+            local co_stack = coroutine.create(function(a)
+                local secret = a .. "_secret"
+                coroutine.yield()
+                return secret
+            end)
+            assert(coroutine.resume(co_stack, "init"))
+            assert(debug.getstack(co_stack, 1, 2) == "init_secret", "foreign thread debug.getstack failed")
+            debug.setstack(co_stack, 1, 2, "mutated_secret")
+            local ok_co, res_co = coroutine.resume(co_stack)
+            assert(ok_co and res_co == "mutated_secret", "foreign thread debug.setstack failed")
+
+            local nil_scr = Instance.new("LocalScript")
+            local found_nil_scr = false
+            for _, s in ipairs(getscripts()) do
+                if s == nil_scr then found_nil_scr = true break end
+            end
+            assert(found_nil_scr, "getscripts missed nil-parented script")
+            nil_scr:Destroy()
 
             -- teleport queue persistence / clear tests
             clearteleportqueue()

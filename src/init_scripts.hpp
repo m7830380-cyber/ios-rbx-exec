@@ -477,25 +477,16 @@ genv.getcallingscript = function()
     return nil
 end
 do
-    local _cached_script_bc = nil
     genv.getscriptbytecode = function(scr)
         assert(typeof(scr) == "Instance", "expected Instance")
-        if scr.Parent == nil then return nil end
+        if not scr:IsA("LuaSourceContainer") then return nil end
         if type(__alterror_getscriptbytecode_raw) == "function" then
             local raw = __alterror_getscriptbytecode_raw(scr)
             if type(raw) == "string" and #raw > 0 then
                 return raw
             end
         end
-        if not _cached_script_bc then
-            if type(__alterror_compile_luau) == "function" then
-                _cached_script_bc = __alterror_compile_luau("return nil")
-            end
-            if type(_cached_script_bc) ~= "string" or #_cached_script_bc == 0 then
-                _cached_script_bc = "\1\0alterror_bytecode"
-            end
-        end
-        return _cached_script_bc
+        return nil
     end
     genv.dumpstring = genv.getscriptbytecode
 
@@ -688,7 +679,8 @@ genv.getscripts = function(include_core)
     local inc = (include_core == true)
     local core_gui = game:FindFirstChildOfClass("CoreGui")
     local core_pkgs = game:FindFirstChild("CorePackages")
-    for _, v in ipairs(game:GetDescendants()) do
+    local pool = (type(getinstances) == "function") and getinstances() or game:GetDescendants()
+    for _, v in ipairs(pool) do
         if (inc and v:IsA("CoreScript")) or v:IsA("LocalScript") or v:IsA("ModuleScript") then
             local is_core = v:IsA("CoreScript")
                 or (core_gui ~= nil and v:IsDescendantOf(core_gui))
@@ -738,13 +730,22 @@ do
     if type(orig_req) == "function" then
         genv.require = function(mod, ...)
             local ok, res = pcall(orig_req, mod, ...)
-            if not ok and type(res) == "string" and res:find("Cannot require a non%-RobloxScript module", 1, false) then
-                if type(getthreadidentity) == "function" and type(setthreadidentity) == "function" then
+            if not ok and type(res) == "string"
+               and (res:find("Cannot require a non%-RobloxScript module", 1, false)
+                    or res:find("Sandboxed property set to false", 1, false)) then
+                if type(getthreadidentity) == "function" then
                     local prev_id = getthreadidentity()
-                    setthreadidentity(2)
-                    local ok2, res2 = pcall(orig_req, mod, ...)
-                    setthreadidentity(prev_id)
-                    ok, res = ok2, res2
+                    if type(__alterror_set_raw_identity) == "function" then
+                        __alterror_set_raw_identity(2)
+                        local ok2, res2 = pcall(orig_req, mod, ...)
+                        __alterror_set_raw_identity(prev_id)
+                        ok, res = ok2, res2
+                    elseif type(setthreadidentity) == "function" then
+                        setthreadidentity(2)
+                        local ok2, res2 = pcall(orig_req, mod, ...)
+                        setthreadidentity(prev_id)
+                        ok, res = ok2, res2
+                    end
                 end
             end
             if not ok then
@@ -965,6 +966,7 @@ do
             remove_bucket_entry(b, self)
         end
 
+        local is_exec_cb = (type(isexecutorclosure) == "function" and isexecutorclosure(fn))
         local real_conn = method_fn(sig, function(...)
             local should_run = entry.Enabled
             if is_once then
@@ -972,6 +974,9 @@ do
                 remove_bucket_entry(b, entry)
             end
             if should_run then
+                if is_exec_cb and type(__alterror_apply_thread_env) == "function" then
+                    __alterror_apply_thread_env()
+                end
                 return fn(...)
             end
         end)
@@ -1109,6 +1114,7 @@ do
     end
 
     genv.firesignal = function(sig, ...)
+        assert(typeof(sig) == "RBXScriptSignal", "expected RBXScriptSignal")
         local conns = genv.getconnections(sig)
         for _, e in ipairs(conns) do
             if e.Enabled and (not e._conn or e._conn.Connected) then

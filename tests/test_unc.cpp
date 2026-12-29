@@ -1063,13 +1063,11 @@ void push_inactive_proto_host(lua_State* L, LuaTable* env, Proto* sub) {
     }
     lua_pop(L, 1);
     if (!inert_p) {
-        std::string bc = Luau::compile("error('cannot call an inactive proto')");
-        if (luau_load(L, "@inert_proto", bc.data(), bc.size(), 0) == 0 && lua_isfunction(L, -1)) {
+        std::string ierr;
+        if (compile_and_load(L, "error('cannot call an inactive proto')", "@inert_proto", ierr) && lua_isfunction(L, -1)) {
             const Closure* icl = static_cast<const Closure*>(lua_topointer(L, -1));
             if (icl && !icl->isC) inert_p = icl->l.p;
             lua_rawsetfield(L, LUA_REGISTRYINDEX, kRegInertProto);
-        } else {
-            lua_pop(L, 1);
         }
     }
     if (!inert_p) {
@@ -2398,7 +2396,11 @@ int l_getscriptbytecode(lua_State* L) {
         lua_pushnil(L);
         return 1;
     }
-    static const std::string kMockBc = Luau::compile("return nil");
+    static const std::string kMockBc = []() {
+        std::string bc;
+        alterror::compile_luau("return nil", bc);
+        return bc;
+    }();
     lua_pushlstring(L, kMockBc.data(), kMockBc.size());
     return 1;
 }

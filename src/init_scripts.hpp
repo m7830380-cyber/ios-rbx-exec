@@ -613,32 +613,37 @@ genv.getpcd = function(inst)
 end
 
 genv.fireproximityprompt = function(pp)
-    if typeof(pp) == "Instance" and pp:IsA("ProximityPrompt") then
-        local players = game:GetService("Players")
-        local lp = players and players.LocalPlayer or nil
-        if pp.PromptButtonHoldBegan then
-            genv.firesignal(pp.PromptButtonHoldBegan, lp)
-        end
-        pcall(function() pp:InputHoldBegin() end)
-        task.wait(pp.HoldDuration or 0)
-        pcall(function() pp:InputHoldEnd() end)
-        if pp.Triggered then
-            genv.firesignal(pp.Triggered, lp)
-        end
-        if pp.TriggerEnded then
-            genv.firesignal(pp.TriggerEnded, lp)
-        end
-        if pp.PromptButtonHoldEnded then
-            genv.firesignal(pp.PromptButtonHoldEnded, lp)
-        end
+    assert(typeof(pp) == "Instance" and pp:IsA("ProximityPrompt"), "ProximityPrompt expected")
+    if type(__alterror_fireproximityprompt_raw) == "function" then
+        __alterror_fireproximityprompt_raw(pp)
+        return
+    end
+    local players = game:GetService("Players")
+    local lp = players and players.LocalPlayer or nil
+    if pp.PromptButtonHoldBegan then
+        genv.firesignal(pp.PromptButtonHoldBegan, lp)
+    end
+    pcall(function() pp:InputHoldBegin() end)
+    task.wait(pp.HoldDuration or 0)
+    pcall(function() pp:InputHoldEnd() end)
+    if pp.Triggered then
+        genv.firesignal(pp.Triggered, lp)
+    end
+    if pp.TriggerEnded then
+        genv.firesignal(pp.TriggerEnded, lp)
+    end
+    if pp.PromptButtonHoldEnded then
+        genv.firesignal(pp.PromptButtonHoldEnded, lp)
     end
 end
 
-genv.fireclickdetector = function(cd, dist)
-    if typeof(cd) == "Instance" and cd:IsA("ClickDetector") then
-        local players = game:GetService("Players")
-        genv.firesignal(cd.MouseClick, players.LocalPlayer)
-    end
+genv.fireclickdetector = function(cd, dist, event_name)
+    assert(typeof(cd) == "Instance" and cd:IsA("ClickDetector"), "ClickDetector expected")
+    local sig_name = type(event_name) == "string" and event_name or "MouseClick"
+    local sig = cd[sig_name]
+    assert(typeof(sig) == "RBXScriptSignal", "invalid ClickDetector event")
+    local players = game:GetService("Players")
+    genv.firesignal(sig, players and players.LocalPlayer or nil)
 end
 
 genv.firetouchinterest = function(p1, p2, toggle)
@@ -681,7 +686,8 @@ genv.getscripts = function(include_core)
     local core_pkgs = game:FindFirstChild("CorePackages")
     local pool = (type(getinstances) == "function") and getinstances() or game:GetDescendants()
     for _, v in ipairs(pool) do
-        if (inc and v:IsA("CoreScript")) or v:IsA("LocalScript") or v:IsA("ModuleScript") then
+        if (inc and v:IsA("CoreScript"))
+           or (not v:IsA("CoreScript") and (v:IsA("BaseScript") or v:IsA("ModuleScript"))) then
             local is_core = v:IsA("CoreScript")
                 or (core_gui ~= nil and v:IsDescendantOf(core_gui))
                 or (core_pkgs ~= nil and v:IsDescendantOf(core_pkgs))
@@ -788,6 +794,17 @@ do
                 end
             end
         end
+        if type(__alterror_is_module_loaded_raw) == "function" then
+            local pool = (type(getinstances) == "function") and getinstances() or game:GetDescendants()
+            for _, v in ipairs(pool) do
+                if typeof(v) == "Instance" and v:IsA("ModuleScript")
+                   and not seen[v] and not errored_modules[v]
+                   and __alterror_is_module_loaded_raw(v) then
+                    seen[v] = true
+                    table.insert(list, v)
+                end
+            end
+        end
         for mod in pairs(loaded_modules) do
             if typeof(mod) == "Instance" and not seen[mod] and not errored_modules[mod] then
                 seen[mod] = true
@@ -838,6 +855,18 @@ do
                 __alterror_apply_thread_env()
                 return fn(...)
             end)
+        end
+    end
+    if type(__alterror_make_task_wait_hook) == "function" and type(renv) == "table" and type(renv.task) == "table" then
+        local orig_task = renv.task
+        if type(orig_task.wait) == "function" then
+            local t = {}
+            for k, v in pairs(orig_task) do
+                t[k] = v
+            end
+            t.wait = __alterror_make_task_wait_hook(orig_task.wait)
+            setreadonly(t, true)
+            genv.task = t
         end
     end
 end
@@ -1115,6 +1144,9 @@ do
 
     genv.firesignal = function(sig, ...)
         assert(typeof(sig) == "RBXScriptSignal", "expected RBXScriptSignal")
+        if type(__alterror_validate_signal_args) == "function" then
+            __alterror_validate_signal_args(sig, ...)
+        end
         local conns = genv.getconnections(sig)
         for _, e in ipairs(conns) do
             if e.Enabled and (not e._conn or e._conn.Connected) then
@@ -1133,6 +1165,9 @@ end
 if type(debug) == "table" then
     local dbg = {}
     for k, v in pairs(debug) do dbg[k] = v end
+    if type(__alterror_make_debug_info_hook) == "function" and type(dbg.info) == "function" then
+        dbg.info = __alterror_make_debug_info_hook(dbg.info)
+    end
     dbg.getmetatable = getrawmetatable
     dbg.setmetatable = setrawmetatable
     dbg.getupvalue = __alterror_debug_getupvalue
@@ -1239,7 +1274,7 @@ if type(debug) == "table" then
                 target = target + 1
             end
         end
-        local s, l, n, f, a, v = debug.info(target, "slnfa")
+        local s, l, n, f, a, v = dbg.info(target, "slnfa")
         local nups = 0
         if type(f) == "function" then
             local up = __alterror_debug_getupvalues(f)
@@ -1380,10 +1415,14 @@ do
             elseif kind == "Text" then
                 if k == "Text" then
                     inst.Text = v
+                    pcall(function() props.TextBounds = inst.TextBounds end)
                 elseif k == "Position" then
                     inst.Position = UDim2.fromOffset(v.X, v.Y)
                 elseif k == "Size" and type(v) == "number" then
                     inst.TextSize = v
+                    pcall(function() props.TextBounds = inst.TextBounds end)
+                elseif k == "Font" then
+                    pcall(function() props.TextBounds = inst.TextBounds end)
                 end
             elseif kind == "Line" then
                 if k == "From" or k == "To" or k == "Thickness" then
@@ -1408,13 +1447,12 @@ do
                 return props[k]
             end,
             __newindex = function(_, k, v)
-                if props[k] == v then return end
                 props[k] = v
                 pcall(apply_prop, k, v)
             end,
         }
         setmetatable(obj, mt)
-        drawing_objs[obj] = true
+        drawing_objs[obj] = { props = props, apply = apply_prop }
         return obj
     end
 
@@ -1428,13 +1466,18 @@ do
         end
     end
     genv.isrenderobj = function(o)
-        return drawing_objs[o] == true
+        return drawing_objs[o] ~= nil
     end
     genv.getrenderproperty = function(o, k)
-        return o[k]
+        local rec = drawing_objs[o]
+        assert(rec ~= nil, "invalid render object")
+        return rec.props[k]
     end
     genv.setrenderproperty = function(o, k, v)
-        o[k] = v
+        local rec = drawing_objs[o]
+        assert(rec ~= nil, "invalid render object")
+        rec.props[k] = v
+        pcall(rec.apply, k, v)
     end
 end
 

@@ -1350,8 +1350,41 @@ int l_readfile(lua_State* L) {
     return 1;
 }
 
+bool is_dangerous_write_extension(const std::string& raw_path) {
+    std::string p = raw_path;
+    while (!p.empty() && (p.back() == ' ' || p.back() == '.' || p.back() == '\0')) {
+        p.pop_back();
+    }
+    const size_t slash = p.find_last_of("/\\");
+    const size_t dot = p.find_last_of('.');
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) {
+        return false;
+    }
+    std::string ext = p.substr(dot);
+    for (char& ch : ext) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    static const char* const kBlocked[] = {
+        ".exe", ".dll", ".bat", ".cmd", ".com", ".cpl", ".scr", ".pif",
+        ".vbs", ".vbe", ".js",  ".jse", ".wsf", ".wsh", ".ps1", ".psm1",
+        ".psd1", ".msi", ".msp", ".mst", ".hta", ".reg", ".inf", ".scf",
+        ".lnk", ".sh",  ".bash", ".zsh", ".csh", ".ksh", ".dylib", ".so",
+        ".app", ".ipa", ".deb", ".pkg", ".dmg", ".jar", ".py",  ".pyc",
+        ".rb",  ".pl",  ".gadget", ".application", ".vxd", ".sys", ".drv",
+    };
+    for (const char* b : kBlocked) {
+        if (ext == b) return true;
+    }
+    return false;
+}
+
 int l_writefile(lua_State* L) {
-    fs::path p = safe_ws_path(luaL_checkstring(L, 1));
+    const char* raw = luaL_checkstring(L, 1);
+    if (is_dangerous_write_extension(raw)) {
+        luaL_error(L, "disallowed file extension");
+        return 0;
+    }
+    fs::path p = safe_ws_path(raw);
     if (p.empty()) return 0;
     size_t len = 0;
     const char* s = luaL_checklstring(L, 2, &len);
@@ -1362,7 +1395,12 @@ int l_writefile(lua_State* L) {
 }
 
 int l_appendfile(lua_State* L) {
-    fs::path p = safe_ws_path(luaL_checkstring(L, 1));
+    const char* raw = luaL_checkstring(L, 1);
+    if (is_dangerous_write_extension(raw)) {
+        luaL_error(L, "disallowed file extension");
+        return 0;
+    }
+    fs::path p = safe_ws_path(raw);
     if (p.empty()) return 0;
     size_t len = 0;
     const char* s = luaL_checklstring(L, 2, &len);
@@ -2650,6 +2688,7 @@ void install_mock_roblox_env(lua_State* L) {
                     return function(_, cls)
                         return cls == "Instance" or raw.ClassName == cls or
                                (cls == "BasePart" and (raw.ClassName == "Part" or raw.ClassName == "MeshPart")) or
+                               (cls == "BaseScript" and (raw.ClassName == "LocalScript" or raw.ClassName == "Script" or raw.ClassName == "CoreScript")) or
                                (cls == "LuaSourceContainer" and (raw.ClassName == "LocalScript" or raw.ClassName == "ModuleScript" or raw.ClassName == "Script")) or
                                (cls == "GuiObject" and (raw.ClassName == "Frame" or raw.ClassName == "TextLabel" or raw.ClassName == "ImageLabel"))
                     end
@@ -2812,7 +2851,11 @@ void install_mock_roblox_env(lua_State* L) {
             if cls == "BindableEvent" then props.Event = make_sig(false)
             elseif cls == "Tool" then props.Activated = make_sig(true)
             elseif cls == "RemoteEvent" then props.OnServerEvent = make_sig(true)
-            elseif cls == "ClickDetector" then props.MouseClick = make_sig(true)
+            elseif cls == "ClickDetector" then
+                props.MouseClick = make_sig(true)
+                props.RightMouseClick = make_sig(true)
+                props.MouseHoverEnter = make_sig(true)
+                props.MouseHoverLeave = make_sig(true)
             elseif cls == "ProximityPrompt" then
                 props.Triggered = make_sig(true); props.TriggerEnded = make_sig(true)
                 props.PromptButtonHoldBegan = make_sig(true); props.PromptButtonHoldEnded = make_sig(true)
@@ -3753,6 +3796,37 @@ int main(int argc, char** argv) {
                 if m.Name == "Constants" then saw_loaded = true end
             end
             assert(saw_loaded and not saw_unloaded, "getloadedmodules() should exclude unloaded ModuleScripts")
+
+            assert(not pcall(writefile, "bad_payload.exe", "MZ"), "writefile should reject .exe")
+            assert(not pcall(writefile, "bad_payload.EXE.", "MZ"), "writefile should reject .EXE.")
+            assert(not pcall(appendfile, "bad_payload.ps1", "echo 1"), "appendfile should reject .ps1")
+            assert(not isfile("bad_payload.exe"), "disallowed .exe should not exist")
+
+            local client_scr = Instance.new("Script")
+            client_scr.Name = "NilClientScript"
+            local saw_client_scr = false
+            for _, s in ipairs(getscripts()) do
+                if s == client_scr then saw_client_scr = true break end
+            end
+            assert(saw_client_scr, "getscripts() should return nil-parented Script instances")
+            client_scr:Destroy()
+
+            local cd = Instance.new("ClickDetector", workspace)
+            local rmb_player = nil
+            cd.RightMouseClick:Connect(function(plr) rmb_player = plr end)
+            fireclickdetector(cd, 0, "RightMouseClick")
+            assert(rmb_player == game:GetService("Players").LocalPlayer, "fireclickdetector RightMouseClick failed")
+            cd:Destroy()
+
+            local dr = Drawing.new("Text")
+            setrenderproperty(dr, "Text", "sunc_ok")
+            setrenderproperty(dr, "Visible", true)
+            assert(isrenderobj(dr) == true, "isrenderobj failed")
+            assert(getrenderproperty(dr, "Text") == "sunc_ok", "setrenderproperty Text mismatch")
+            assert(getrenderproperty(dr, "Visible") == true, "setrenderproperty Visible mismatch")
+            assert(not pcall(setrenderproperty, {}, "Text", "x"), "setrenderproperty should error on non-Drawing")
+            dr:Remove()
+            assert(isrenderobj(dr) == false, "isrenderobj should be false after Remove")
         )LUA";
         g_thread_ids[exec_L] = 8;
         std::string fx_err;

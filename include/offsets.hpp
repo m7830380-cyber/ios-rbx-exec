@@ -249,6 +249,28 @@ namespace actor {
     inline constexpr size_t    gs_shared_ref        = 0x2a8;     // GlobalState + 0x2a8 -> shared LuaTableRef
 }
 
+namespace proximity_prompt {
+    inline constexpr uintptr_t trigger              = 0x2e372b0; // void(void* pp)
+    inline constexpr uintptr_t hold_begin           = 0x2e37b14; // void(void* pp)
+    inline constexpr uintptr_t hold_end             = 0x2e37ce4; // void(void* pp)
+}
+
+namespace tags {
+    inline constexpr size_t    inst_adj             = 0x58;      // Tags PropDesc expects Instance* + 0x58
+    inline constexpr uintptr_t get_fn               = 0x2a85990; // BinaryString(x8) fn(inst + 0x58)
+    inline constexpr uintptr_t set_fn               = 0x2a859b8; // void(inst + 0x58, const BinaryString*)
+    inline constexpr uintptr_t binary_str_ctor      = 0x2bef548; // void(BinaryString* out, const std::string* s)
+    inline constexpr uintptr_t binary_str_view      = 0x2bef82c; // const std::string*(const BinaryString* in)
+    inline constexpr uintptr_t binary_str_dtor      = 0x1ddf90;  // void(BinaryString* obj)
+}
+
+namespace modulescript {
+    inline constexpr size_t    inline_vm            = 0x120;     // ModuleScript + 0x120 -> single-VM GlobalState* (>= 8)
+    inline constexpr size_t    inline_state         = 0x128;     // ModuleScript + 0x128 -> LoadedModuleState*
+    inline constexpr size_t    multi_map            = 0x150;     // ModuleScript + 0x150 -> masked (& ~7ULL) map, bucket list at +0x10
+    inline constexpr size_t    lms_loaded_off       = 0x02;      // uint8_t LoadedModuleState + 0x02 == 1
+}
+
 inline uintptr_t deobfuscate_lua_state(uintptr_t global_state) noexcept {
     const uintptr_t ptr_addr = global_state + script_context::gs_lua_state;
     const uint32_t lo = *reinterpret_cast<const uint32_t*>(ptr_addr) - static_cast<uint32_t>(ptr_addr);

@@ -699,7 +699,9 @@ void populate_renv_global_refs(lua_State* L, int renv_idx) {
         // Fallback: check live non-executor closures in registry for the game's _G / shared table
         static std::atomic<bool> s_logged_ref_miss{false};
         if (std::strcmp(key, "_G") == 0 && !s_logged_ref_miss.exchange(true, std::memory_order_relaxed)) {
-            rbx_log(2, "[Alterror] push_lua_ref(gs + _G) returned non-table; scanning registry fallback");
+            if (g_api.stdout_printf) {
+                g_api.stdout_printf(2, "%s", "[Alterror] push_lua_ref(gs + _G) returned non-table; scanning registry fallback");
+            }
         }
         bool found_reg = false;
         g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegClosures);
@@ -4924,13 +4926,10 @@ int l_getrunningscripts_raw(lua_State* L) {
     return 1;
 }
 
+std::string safe_descriptor_name(const void* desc);
+
 int l_is_module_loaded_raw(lua_State* L) {
     if (!is_userdata_type(L, 1, "Instance")) {
-        g_api.pushboolean(L, 0);
-        return 1;
-    }
-    void* cd = get_instance_class_desc(L, 1);
-    if (!cd || safe_descriptor_name(cd) != "ModuleScript") {
         g_api.pushboolean(L, 0);
         return 1;
     }
@@ -4940,6 +4939,12 @@ int l_is_module_loaded_raw(lua_State* L) {
         return 1;
     }
     const uintptr_t base = reinterpret_cast<uintptr_t>(inst);
+    uintptr_t cd = 0;
+    if (!safe_read_pod(base + rbx::offsets::instance::class_desc, cd) ||
+        safe_descriptor_name(reinterpret_cast<const void*>(cd)) != "ModuleScript") {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
     bool loaded = false;
 
     uintptr_t inline_vm = 0;

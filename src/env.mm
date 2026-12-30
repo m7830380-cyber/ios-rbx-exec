@@ -13,6 +13,7 @@
 #include <CommonCrypto/CommonHMAC.h>
 #include <Foundation/Foundation.h>
 #include <UIKit/UIKit.h>
+#include <mach/mach.h>
 
 #include <algorithm>
 #include <atomic>
@@ -545,6 +546,35 @@ inline bool tstr_view_namecall(lua_State* L, const char*& out_str, uint32_t& out
     return true;
 }
 
+inline bool is_valid_userspace_ptr(const void* p) noexcept {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    return addr >= 0x100000000ULL && addr < 0x10000000000ULL &&
+           (addr & (sizeof(uintptr_t) - 1)) == 0;
+}
+
+template <typename T>
+inline bool safe_read_pod(uintptr_t addr, T& out) noexcept {
+    if (!is_valid_userspace_ptr(reinterpret_cast<const void*>(addr & ~uintptr_t(7)))) {
+        return false;
+    }
+    vm_size_t out_sz = 0;
+    const kern_return_t kr = vm_read_overwrite(
+        mach_task_self(), static_cast<vm_address_t>(addr), sizeof(T),
+        reinterpret_cast<vm_address_t>(&out), &out_sz);
+    return kr == KERN_SUCCESS && out_sz == sizeof(T);
+}
+
+inline bool safe_read_bytes(uintptr_t addr, void* out, size_t len) noexcept {
+    if (!len || !is_valid_userspace_ptr(reinterpret_cast<const void*>(addr & ~uintptr_t(7)))) {
+        return false;
+    }
+    vm_size_t out_sz = 0;
+    const kern_return_t kr = vm_read_overwrite(
+        mach_task_self(), static_cast<vm_address_t>(addr), static_cast<vm_size_t>(len),
+        reinterpret_cast<vm_address_t>(out), &out_sz);
+    return kr == KERN_SUCCESS && out_sz == len;
+}
+
 bool thread_in_our_threads(lua_State* L, lua_State* T);
 
 int c_yield_noop(lua_State*) {
@@ -657,17 +687,78 @@ void populate_renv_global_refs(lua_State* L, int renv_idx) {
     auto sync_ref = [&](size_t ref_off, const char* key, bool force_replace_self) {
         g_api.push_lua_ref(reinterpret_cast<const void*>(gs + ref_off), L);
         if (g_api.type(L, -1) == LUA_TTABLE) {
-            g_api.setfield(L, abs_renv, key);
+            if (g_api.rawsetfield) {
+                g_api.rawsetfield(L, abs_renv, key);
+            } else {
+                g_api.setfield(L, abs_renv, key);
+            }
             return;
         }
         pop(L, 1);
+
+        // Fallback: check live non-executor closures in registry for the game's _G / shared table
+        static std::atomic<bool> s_logged_ref_miss{false};
+        if (std::strcmp(key, "_G") == 0 && !s_logged_ref_miss.exchange(true, std::memory_order_relaxed)) {
+            rbx_log(2, "[Alterror] push_lua_ref(gs + _G) returned non-table; scanning registry fallback");
+        }
+        bool found_reg = false;
+        g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegClosures);
+        const int exec_tbl_idx = g_api.gettop(L);
+        g_api.rawgetfield(L, LUA_REGISTRYINDEX, kRegGenv);
+        const void* genv_ptr = g_api.topointer(L, -1);
+        pop(L, 1);
+
+        g_api.pushnil(L);
+        for (int iter = 0; iter < 4096 && g_api.next(L, LUA_REGISTRYINDEX) != 0; ++iter) {
+            const int tt = g_api.type(L, -1);
+            if (tt == LUA_TFUNCTION && !g_api.iscfunction(L, -1)) {
+                bool is_exec = false;
+                if (g_api.type(L, exec_tbl_idx) == LUA_TTABLE) {
+                    g_api.pushvalue(L, -1);
+                    g_api.rawget(L, exec_tbl_idx);
+                    is_exec = (g_api.type(L, -1) != LUA_TNIL);
+                    pop(L, 1);
+                }
+                if (!is_exec) {
+                    g_api.getfenv(L, -1);
+                    if (g_api.type(L, -1) == LUA_TTABLE) {
+                        g_api.rawgetfield(L, -1, key);
+                        if (g_api.type(L, -1) == LUA_TTABLE &&
+                            !g_api.rawequal(L, -1, abs_renv) &&
+                            g_api.topointer(L, -1) != genv_ptr) {
+                            if (g_api.rawsetfield) {
+                                g_api.rawsetfield(L, abs_renv, key);
+                            } else {
+                                g_api.setfield(L, abs_renv, key);
+                            }
+                            found_reg = true;
+                        } else {
+                            pop(L, 1);
+                        }
+                    }
+                    pop(L, 1);
+                }
+            }
+            pop(L, 1);
+            if (found_reg) {
+                pop(L, 1); // key left by lua_next
+                break;
+            }
+        }
+        g_api.settop(L, exec_tbl_idx - 1);
+        if (found_reg) return;
+
         g_api.rawgetfield(L, abs_renv, key);
         const bool need_fallback = (g_api.type(L, -1) != LUA_TTABLE) ||
                                    (force_replace_self && g_api.rawequal(L, -1, abs_renv));
         pop(L, 1);
         if (need_fallback) {
             g_api.createtable(L, 0, 0);
-            g_api.setfield(L, abs_renv, key);
+            if (g_api.rawsetfield) {
+                g_api.rawsetfield(L, abs_renv, key);
+            } else {
+                g_api.setfield(L, abs_renv, key);
+            }
         }
     };
     sync_ref(rbx::offsets::actor::gs_g_ref, "_G", true);
@@ -1559,12 +1650,6 @@ struct UdataHookSlots {
 UdataHookSlots g_udata_hooks[rbx_struct::utag_limit];
 std::atomic<int> g_inst_utag{-1};
 std::atomic<int> g_sig_utag{-1};
-
-inline bool is_valid_userspace_ptr(const void* p) noexcept {
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-    return addr >= 0x100000000ULL && addr < 0x10000000000ULL &&
-           (addr & (sizeof(uintptr_t) - 1)) == 0;
-}
 
 void udata_inst_index(lua_State* L, void* data, int atom, uint16_t* cachedslot, int utag) {
     set_last_api_breadcrumb("udata_inst_index");
@@ -4844,6 +4929,11 @@ int l_is_module_loaded_raw(lua_State* L) {
         g_api.pushboolean(L, 0);
         return 1;
     }
+    void* cd = get_instance_class_desc(L, 1);
+    if (!cd || safe_descriptor_name(cd) != "ModuleScript") {
+        g_api.pushboolean(L, 0);
+        return 1;
+    }
     void* inst = instance_raw_ptr_at(L, 1);
     if (!inst || !is_valid_userspace_ptr(inst)) {
         g_api.pushboolean(L, 0);
@@ -4852,30 +4942,38 @@ int l_is_module_loaded_raw(lua_State* L) {
     const uintptr_t base = reinterpret_cast<uintptr_t>(inst);
     bool loaded = false;
 
-    const uintptr_t inline_vm = *reinterpret_cast<const uintptr_t*>(
-        base + rbx::offsets::modulescript::inline_vm);
-    const auto* inline_state = *reinterpret_cast<const uint8_t* const*>(
-        base + rbx::offsets::modulescript::inline_state);
-    if (inline_vm >= 8 && is_valid_userspace_ptr(inline_state)) {
-        if (inline_state[rbx::offsets::modulescript::lms_loaded_off] == 1) {
+    uintptr_t inline_vm = 0;
+    uintptr_t inline_state = 0;
+    if (safe_read_pod(base + rbx::offsets::modulescript::inline_vm, inline_vm) &&
+        safe_read_pod(base + rbx::offsets::modulescript::inline_state, inline_state) &&
+        inline_vm >= 8 &&
+        is_valid_userspace_ptr(reinterpret_cast<const void*>(inline_state))) {
+        uint8_t loaded_flag = 0;
+        if (safe_read_pod(inline_state + rbx::offsets::modulescript::lms_loaded_off, loaded_flag) &&
+            loaded_flag == 1) {
             loaded = true;
         }
     }
 
-    if (!loaded) {
-        const uintptr_t multi_raw = *reinterpret_cast<const uintptr_t*>(
-            base + rbx::offsets::modulescript::multi_map);
+    uintptr_t multi_raw = 0;
+    if (!loaded && safe_read_pod(base + rbx::offsets::modulescript::multi_map, multi_raw)) {
         const uintptr_t map_ptr = multi_raw & ~uintptr_t(7);
-        if (is_valid_userspace_ptr(reinterpret_cast<const void*>(map_ptr))) {
-            const uint8_t* node = *reinterpret_cast<const uint8_t* const*>(map_ptr + 0x10);
-            for (int step = 0; step < 256 && is_valid_userspace_ptr(node); ++step) {
-                const auto* st = *reinterpret_cast<const uint8_t* const*>(node + 0x18);
-                if (is_valid_userspace_ptr(st) &&
-                    st[rbx::offsets::modulescript::lms_loaded_off] == 1) {
+        uintptr_t node = 0;
+        if (is_valid_userspace_ptr(reinterpret_cast<const void*>(map_ptr)) &&
+            safe_read_pod(map_ptr + 0x10, node)) {
+            for (int step = 0; step < 256 && is_valid_userspace_ptr(reinterpret_cast<const void*>(node)); ++step) {
+                uintptr_t st = 0;
+                uint8_t loaded_flag = 0;
+                if (safe_read_pod(node + 0x18, st) &&
+                    is_valid_userspace_ptr(reinterpret_cast<const void*>(st)) &&
+                    safe_read_pod(st + rbx::offsets::modulescript::lms_loaded_off, loaded_flag) &&
+                    loaded_flag == 1) {
                     loaded = true;
                     break;
                 }
-                node = *reinterpret_cast<const uint8_t* const*>(node + 0x00);
+                uintptr_t next_node = 0;
+                if (!safe_read_pod(node + 0x00, next_node)) break;
+                node = next_node;
             }
         }
     }
@@ -5474,20 +5572,23 @@ bool is_in_image_range(uintptr_t ptr, uintptr_t start_off, uintptr_t end_off) no
 
 const char* get_descriptor_rtti_name(const void* obj) noexcept {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(obj);
-    if (!addr || (addr & (sizeof(uintptr_t) - 1)) != 0) return nullptr;
-    const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(addr);
+    if (!is_valid_userspace_ptr(obj)) return nullptr;
+    uintptr_t vt = 0;
+    if (!safe_read_pod(addr, vt)) return nullptr;
     if (!is_in_image_range(vt, rbx::offsets::reflection::data_const_start,
                            rbx::offsets::reflection::data_const_end) ||
         (vt & (sizeof(uintptr_t) - 1)) != 0) {
         return nullptr;
     }
-    const uintptr_t ti = *reinterpret_cast<const uintptr_t*>(vt - sizeof(uintptr_t));
+    uintptr_t ti = 0;
+    if (!safe_read_pod(vt - sizeof(uintptr_t), ti)) return nullptr;
     if (!is_in_image_range(ti, rbx::offsets::reflection::data_const_start,
                            rbx::offsets::reflection::data_const_end) ||
         (ti & (sizeof(uintptr_t) - 1)) != 0) {
         return nullptr;
     }
-    const uintptr_t name_ptr = *reinterpret_cast<const uintptr_t*>(ti + sizeof(uintptr_t));
+    uintptr_t name_ptr = 0;
+    if (!safe_read_pod(ti + sizeof(uintptr_t), name_ptr)) return nullptr;
     if (!is_in_image_range(name_ptr, 0, rbx::offsets::reflection::text_end)) return nullptr;
     return reinterpret_cast<const char*>(name_ptr);
 }
@@ -5518,14 +5619,31 @@ bool can_remote_event_replicate(const void* desc) noexcept {
 
 std::string safe_descriptor_name(const void* desc) {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(desc);
-    if (!addr || (addr & (sizeof(uintptr_t) - 1)) != 0) return {};
-    const auto* name_str = *reinterpret_cast<const std::string* const*>(
-        addr + rbx::offsets::reflection::desc_name);
-    if (!name_str || (reinterpret_cast<uintptr_t>(name_str) & (sizeof(uintptr_t) - 1)) != 0) {
+    if (!is_valid_userspace_ptr(desc)) return {};
+    uintptr_t name_str_addr = 0;
+    if (!safe_read_pod(addr + rbx::offsets::reflection::desc_name, name_str_addr) ||
+        !is_valid_userspace_ptr(reinterpret_cast<const void*>(name_str_addr))) {
         return {};
     }
-    if (name_str->empty() || name_str->size() > 256) return {};
-    return *name_str;
+    uint8_t sso[24]{};
+    if (!safe_read_bytes(name_str_addr, sso, sizeof(sso))) return {};
+    const int8_t tag = static_cast<int8_t>(sso[23]);
+    if (tag >= 0) {
+        const size_t len = static_cast<size_t>(tag);
+        if (len == 0 || len > 22) return {};
+        return std::string(reinterpret_cast<const char*>(sso), len);
+    }
+    uintptr_t data_ptr = 0;
+    size_t len = 0;
+    std::memcpy(&data_ptr, sso, sizeof(data_ptr));
+    std::memcpy(&len, sso + sizeof(data_ptr), sizeof(len));
+    if (len == 0 || len > 256 ||
+        !is_valid_userspace_ptr(reinterpret_cast<const void*>(data_ptr & ~uintptr_t(7)))) {
+        return {};
+    }
+    std::string out(len, '\0');
+    if (!safe_read_bytes(data_ptr, &out[0], len)) return {};
+    return out;
 }
 
 bool is_userdata_type(lua_State* L, int idx, const char* expected) {
@@ -5548,24 +5666,25 @@ int l_signal_bucket_key(lua_State* L) {
         return 1;
     }
     void* ud = g_api.touserdata(L, 1);
-    if (!ud) {
+    if (!is_valid_userspace_ptr(ud)) {
         g_api.pushnumber(L, 0.0);
         return 1;
     }
-    const uint8_t* udata_hdr = reinterpret_cast<const uint8_t*>(ud) - 0x10;
-    const uint32_t ulen = *reinterpret_cast<const uint32_t*>(udata_hdr + 4);
-    if (ulen < sizeof(void*)) {
+    uint32_t ulen = 0;
+    if (!safe_read_pod(reinterpret_cast<uintptr_t>(ud) - 0x0c, ulen) || ulen < sizeof(void*)) {
         g_api.pushnumber(L, 0.0);
         return 1;
     }
-    void* ev = *reinterpret_cast<void* const*>(ud);
-    if (!is_valid_userspace_ptr(ev)) {
+    uintptr_t ev = 0;
+    if (!safe_read_pod(reinterpret_cast<uintptr_t>(ud), ev) ||
+        !is_valid_userspace_ptr(reinterpret_cast<const void*>(ev))) {
         g_api.pushnumber(L, 0.0);
         return 1;
     }
-    const uintptr_t p0 = *reinterpret_cast<const uintptr_t*>(ev);
-    const uintptr_t p1 = *reinterpret_cast<const uintptr_t*>(
-        reinterpret_cast<uintptr_t>(ev) + 0x18);
+    uintptr_t p0 = 0;
+    uintptr_t p1 = 0;
+    if (!safe_read_pod(ev, p0)) p0 = 0;
+    if (!safe_read_pod(ev + 0x18, p1)) p1 = 0;
     const uint64_t h = (static_cast<uint64_t>(p0) * 0x9e3779b97f4a7c15ULL) ^
                        static_cast<uint64_t>(p1);
     g_api.pushnumber(L, static_cast<double>(h & ((1ULL << 53) - 1)));
@@ -5575,15 +5694,22 @@ int l_signal_bucket_key(lua_State* L) {
 const void* get_signal_event_descriptor(lua_State* L, int idx) {
     if (!is_rbx_script_signal(L, idx)) return nullptr;
     void* ud = g_api.touserdata(L, idx);
-    if (!ud) return nullptr;
-    void* ev = *reinterpret_cast<void* const*>(ud);
-    if (!ev || (reinterpret_cast<uintptr_t>(ev) & (sizeof(uintptr_t) - 1)) != 0) return nullptr;
+    if (!is_valid_userspace_ptr(ud)) return nullptr;
+    uintptr_t ev = 0;
+    if (!safe_read_pod(reinterpret_cast<uintptr_t>(ud), ev) ||
+        !is_valid_userspace_ptr(reinterpret_cast<const void*>(ev))) {
+        return nullptr;
+    }
     // LuaSignalData stores EventDescriptor* at +0x00 (and Instance* at +0x18).
-    const void* desc = *reinterpret_cast<const void* const*>(ev);
-    if (is_event_desc(desc)) return desc;
-    const void* fallback = *reinterpret_cast<const void* const*>(
-        reinterpret_cast<uintptr_t>(ev) + 0x18);
-    return is_event_desc(fallback) ? fallback : nullptr;
+    uintptr_t desc = 0;
+    if (safe_read_pod(ev, desc) && is_event_desc(reinterpret_cast<const void*>(desc))) {
+        return reinterpret_cast<const void*>(desc);
+    }
+    uintptr_t fallback = 0;
+    if (safe_read_pod(ev + 0x18, fallback) && is_event_desc(reinterpret_cast<const void*>(fallback))) {
+        return reinterpret_cast<const void*>(fallback);
+    }
+    return nullptr;
 }
 
 struct SignalArgInfo {
@@ -5649,24 +5775,33 @@ int l_cansignalreplicate(lua_State* L) {
 void* get_signal_instance(lua_State* L, int idx) {
     if (!is_rbx_script_signal(L, idx)) return nullptr;
     void* ud = g_api.touserdata(L, idx);
-    void* ev = ud ? *reinterpret_cast<void* const*>(ud) : nullptr;
-    if (!ev || (reinterpret_cast<uintptr_t>(ev) & (sizeof(uintptr_t) - 1)) != 0) return nullptr;
+    if (!is_valid_userspace_ptr(ud)) return nullptr;
+    uintptr_t ev = 0;
+    if (!safe_read_pod(reinterpret_cast<uintptr_t>(ud), ev) ||
+        !is_valid_userspace_ptr(reinterpret_cast<const void*>(ev))) {
+        return nullptr;
+    }
 
-    void* inst = *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(ev) + 0x18);
-    void* weak_cnt = *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(ev) + 0x20);
-    if (weak_cnt && (reinterpret_cast<uintptr_t>(weak_cnt) & (sizeof(uintptr_t) - 1)) == 0) {
-        const int64_t shared_owners = *reinterpret_cast<const int64_t*>(
-            reinterpret_cast<uintptr_t>(weak_cnt) + 0x08);
-        if (shared_owners < 0) return nullptr;
+    uintptr_t inst = 0;
+    uintptr_t weak_cnt = 0;
+    if (!safe_read_pod(ev + 0x18, inst)) inst = 0;
+    if (!safe_read_pod(ev + 0x20, weak_cnt)) weak_cnt = 0;
+    if (weak_cnt) {
+        if (!is_valid_userspace_ptr(reinterpret_cast<const void*>(weak_cnt))) return nullptr;
+        int64_t shared_owners = 0;
+        if (!safe_read_pod(weak_cnt + 0x08, shared_owners) || shared_owners < 0) return nullptr;
     }
-    if (!inst || (reinterpret_cast<uintptr_t>(inst) & (sizeof(uintptr_t) - 1)) != 0) {
+    if (!is_valid_userspace_ptr(reinterpret_cast<const void*>(inst))) {
         // Fallback if EventDescriptor was at +0x18
-        inst = *reinterpret_cast<void* const*>(ev);
-        if (!inst || (reinterpret_cast<uintptr_t>(inst) & (sizeof(uintptr_t) - 1)) != 0) return nullptr;
+        if (!safe_read_pod(ev, inst) ||
+            !is_valid_userspace_ptr(reinterpret_cast<const void*>(inst))) {
+            return nullptr;
+        }
     }
-    const void* cd = *reinterpret_cast<const void* const*>(
-        reinterpret_cast<uintptr_t>(inst) + rbx::offsets::instance::class_desc);
-    return (cd && get_descriptor_rtti_name(cd)) ? inst : nullptr;
+    uintptr_t cd = 0;
+    if (!safe_read_pod(inst + rbx::offsets::instance::class_desc, cd)) return nullptr;
+    const void* cd_ptr = reinterpret_cast<const void*>(cd);
+    return (cd && get_descriptor_rtti_name(cd_ptr)) ? reinterpret_cast<void*>(inst) : nullptr;
 }
 
 int l_replicatesignal(lua_State* L) {
@@ -5838,6 +5973,7 @@ int l_replicatesignal(lua_State* L) {
 }
 
 int l_validate_signal_args(lua_State* L) {
+    set_last_api_breadcrumb("validate_signal_args");
     if (!is_rbx_script_signal(L, 1)) {
         if (g_api.error) {
             g_api.pushstring(L, "expected RBXScriptSignal");
@@ -5845,26 +5981,24 @@ int l_validate_signal_args(lua_State* L) {
         }
         return 0;
     }
-    if (!get_signal_instance(L, 1)) {
-        if (g_api.error) {
-            g_api.pushstring(L, "signal instance is invalid");
-            g_api.error(L);
-        }
-        return 0;
-    }
-    const void* desc = get_signal_event_descriptor(L, 1);
-    if (!desc) return 0;
-
     const int top = g_api.gettop(L);
     const int argc = (top > 1) ? (top - 1) : 0;
     if (argc <= 0) return 0;
 
+    const void* desc = get_signal_event_descriptor(L, 1);
+    if (!desc) return 0;
+
     const uintptr_t desc_addr = reinterpret_cast<uintptr_t>(desc);
-    const uintptr_t sig_begin = *reinterpret_cast<const uintptr_t*>(
-        desc_addr + rbx::offsets::reflection::event_sig_begin);
-    const uintptr_t sig_end = *reinterpret_cast<const uintptr_t*>(
-        desc_addr + rbx::offsets::reflection::event_sig_end);
-    if (!sig_begin || sig_end <= sig_begin || (sig_begin & 7) != 0 || (sig_end & 7) != 0) return 0;
+    uintptr_t sig_begin = 0;
+    uintptr_t sig_end = 0;
+    if (!safe_read_pod(desc_addr + rbx::offsets::reflection::event_sig_begin, sig_begin) ||
+        !safe_read_pod(desc_addr + rbx::offsets::reflection::event_sig_end, sig_end)) {
+        return 0;
+    }
+    if (!is_valid_userspace_ptr(reinterpret_cast<const void*>(sig_begin)) ||
+        sig_end <= sig_begin || (sig_end & 7) != 0) {
+        return 0;
+    }
     const uintptr_t diff = sig_end - sig_begin;
     if (diff % rbx::offsets::reflection::event_arg_stride != 0) return 0;
     const size_t sig_count = diff / rbx::offsets::reflection::event_arg_stride;
@@ -5872,10 +6006,10 @@ int l_validate_signal_args(lua_State* L) {
 
     for (size_t i = 0; i < static_cast<size_t>(argc) && i < sig_count; ++i) {
         const uintptr_t arg_desc = sig_begin + i * rbx::offsets::reflection::event_arg_stride;
-        const void* obj_type = *reinterpret_cast<const void* const*>(
-            arg_desc + rbx::offsets::reflection::arg_obj_type);
-        if (!obj_type || (reinterpret_cast<uintptr_t>(obj_type) & (sizeof(uintptr_t) - 1)) != 0 ||
-            !get_descriptor_rtti_name(obj_type)) {
+        uintptr_t obj_type_addr = 0;
+        if (!safe_read_pod(arg_desc + rbx::offsets::reflection::arg_obj_type, obj_type_addr)) continue;
+        const void* obj_type = reinterpret_cast<const void*>(obj_type_addr);
+        if (!is_valid_userspace_ptr(obj_type) || !get_descriptor_rtti_name(obj_type)) {
             continue;
         }
         const int stack_idx = static_cast<int>(2 + i);
@@ -5883,18 +6017,25 @@ int l_validate_signal_args(lua_State* L) {
         void* arg_cd = is_userdata_type(L, stack_idx, "Instance") ? get_instance_class_desc(L, stack_idx) : nullptr;
         void* arg_inst = arg_cd ? instance_raw_ptr_at(L, stack_idx) : nullptr;
         bool match = false;
-        if (arg_cd && arg_inst && is_valid_userspace_ptr(arg_inst)) {
+        uintptr_t inst_cd_check = 0;
+        if (arg_cd && arg_inst && is_valid_userspace_ptr(arg_inst) &&
+            safe_read_pod(reinterpret_cast<uintptr_t>(arg_inst) + rbx::offsets::instance::class_desc,
+                          inst_cd_check) &&
+            is_valid_userspace_ptr(reinterpret_cast<const void*>(inst_cd_check))) {
             const std::string expected_name = safe_descriptor_name(obj_type);
             const void* cur = arg_cd;
-            for (int depth = 0; depth < 32 && cur; ++depth) {
+            for (int depth = 0; depth < 32 && is_valid_userspace_ptr(cur); ++depth) {
                 if (cur == obj_type || (!expected_name.empty() && safe_descriptor_name(cur) == expected_name)) {
                     match = true;
                     break;
                 }
-                const void* parent = *reinterpret_cast<const void* const*>(
-                    reinterpret_cast<uintptr_t>(cur) + rbx::offsets::reflection::cd_parent);
-                if (!parent || (reinterpret_cast<uintptr_t>(parent) & (sizeof(uintptr_t) - 1)) != 0 ||
-                    !get_descriptor_rtti_name(parent)) {
+                uintptr_t parent_addr = 0;
+                if (!safe_read_pod(reinterpret_cast<uintptr_t>(cur) + rbx::offsets::reflection::cd_parent,
+                                   parent_addr)) {
+                    break;
+                }
+                const void* parent = reinterpret_cast<const void*>(parent_addr);
+                if (!is_valid_userspace_ptr(parent) || !get_descriptor_rtti_name(parent)) {
                     break;
                 }
                 cur = parent;
@@ -5935,33 +6076,38 @@ bool read_script_protected_bytecode(lua_State* L, int idx, std::string& out_bc, 
 
     std::vector<size_t> candidate_offs;
     const auto base_ps_flag = [&]() -> bool {
-        return *reinterpret_cast<const int32_t*>(
+        int32_t flag = 0;
+        return safe_read_pod(
                    reinterpret_cast<uintptr_t>(inst) +
-                   rbx::offsets::script_bytecode::basescript_ps_flag) == 1;
+                       rbx::offsets::script_bytecode::basescript_ps_flag,
+                   flag) &&
+               flag == 1;
     };
     if (cname == "ModuleScript") {
         candidate_offs.push_back(rbx::offsets::script_bytecode::protected_string_off);
     } else if (cname == "CoreScript") {
         candidate_offs.push_back(rbx::offsets::script_bytecode::corescript_ps_off);
+        candidate_offs.push_back(rbx::offsets::script_bytecode::localscript_ps_off);
         candidate_offs.push_back(rbx::offsets::script_bytecode::protected_string_off);
         candidate_offs.push_back(rbx::offsets::script_bytecode::basescript_ps_off);
     } else if (cname == "LocalScript") {
-        if (base_ps_flag()) {
-            candidate_offs.push_back(rbx::offsets::script_bytecode::protected_string_off);
-            candidate_offs.push_back(rbx::offsets::script_bytecode::basescript_ps_off);
-        } else {
-            candidate_offs.push_back(rbx::offsets::script_bytecode::basescript_ps_off);
-            candidate_offs.push_back(rbx::offsets::script_bytecode::protected_string_off);
-        }
         candidate_offs.push_back(rbx::offsets::script_bytecode::localscript_ps_off);
+        if (base_ps_flag()) {
+            candidate_offs.push_back(rbx::offsets::script_bytecode::basescript_ps_off);
+            candidate_offs.push_back(rbx::offsets::script_bytecode::protected_string_off);
+        } else {
+            candidate_offs.push_back(rbx::offsets::script_bytecode::protected_string_off);
+            candidate_offs.push_back(rbx::offsets::script_bytecode::basescript_ps_off);
+        }
     } else {
         if (base_ps_flag()) {
-            candidate_offs.push_back(rbx::offsets::script_bytecode::protected_string_off);
             candidate_offs.push_back(rbx::offsets::script_bytecode::basescript_ps_off);
+            candidate_offs.push_back(rbx::offsets::script_bytecode::protected_string_off);
         } else {
-            candidate_offs.push_back(rbx::offsets::script_bytecode::basescript_ps_off);
             candidate_offs.push_back(rbx::offsets::script_bytecode::protected_string_off);
+            candidate_offs.push_back(rbx::offsets::script_bytecode::basescript_ps_off);
         }
+        candidate_offs.push_back(rbx::offsets::script_bytecode::localscript_ps_off);
     }
 
     struct BytecodeSpan {
@@ -5971,9 +6117,14 @@ bool read_script_protected_bytecode(lua_State* L, int idx, std::string& out_bc, 
     using GetSpanFn = BytecodeSpan (*)(const void*);
 
     auto view_shared_string = [&](const void* ss_ptr, BytecodeSpan& out_span) -> bool {
-        if (!is_valid_userspace_ptr(ss_ptr)) return false;
-        const void* impl = *reinterpret_cast<const void* const*>(ss_ptr);
-        if (!is_valid_userspace_ptr(impl)) return false;
+        uintptr_t impl = 0;
+        if (!safe_read_pod(reinterpret_cast<uintptr_t>(ss_ptr), impl) ||
+            !is_valid_userspace_ptr(reinterpret_cast<const void*>(impl))) {
+            return false;
+        }
+        // Check SharedStringImpl refcount/pointer look sane before calling ProtectedString::view
+        uintptr_t probe = 0;
+        if (!safe_read_pod(impl, probe)) return false;
         out_span = resolve<GetSpanFn>(
             g_api.base, rbx::offsets::script_bytecode::protected_string_view)(ss_ptr);
         return out_span.data != nullptr &&
@@ -6049,7 +6200,7 @@ bool read_script_protected_bytecode(lua_State* L, int idx, std::string& out_bc, 
         strip_roblox_header(p, sz);
         if (sz < 4) return false;
         const uint8_t b0 = static_cast<uint8_t>(p[0]);
-        if (b0 < 3 || b0 > 14) return false;
+        if (b0 < 3 || b0 > 6) return false;
         size_t pos = 1;
         if (b0 >= 4) {
             const uint8_t b1 = static_cast<uint8_t>(p[1]);

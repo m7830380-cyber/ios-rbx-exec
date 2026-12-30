@@ -869,6 +869,9 @@ do
             genv.task = t
         end
     end
+    if type(__alterror_make_task_wait_hook) == "function" and type(renv) == "table" and type(renv.wait) == "function" then
+        genv.wait = __alterror_make_task_wait_hook(renv.wait)
+    end
 end
 
 if not genv.getgc then

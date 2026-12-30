@@ -3827,6 +3827,14 @@ int main(int argc, char** argv) {
             assert(not pcall(setrenderproperty, {}, "Text", "x"), "setrenderproperty should error on non-Drawing")
             dr:Remove()
             assert(isrenderobj(dr) == false, "isrenderobj should be false after Remove")
+
+            local be = Instance.new("BindableEvent")
+            local be_fired = false
+            be.Event:Connect(function() be_fired = true end)
+            firesignal(be.Event)
+            assert(be_fired, "firesignal(BindableEvent.Event) should fire without crashing or erroring")
+            be:Destroy()
+            firesignal(be.Event)
         )LUA";
         g_thread_ids[exec_L] = 8;
         std::string fx_err;
